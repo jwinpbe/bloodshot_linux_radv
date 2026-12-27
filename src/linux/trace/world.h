@@ -70,6 +70,8 @@ typedef struct {
   Mesh *meshes;
   bool deform,grooms;
   uint64_t version,prefix;
+  float *stream;
+  uint64_t stream_cap;
 } Bank;
 typedef struct Facet Facet;
 typedef struct {
@@ -145,6 +147,8 @@ typedef struct {
   uint64_t n;
   uint32_t mesh;
 } Patch;
+// Mirrors PATCH_MULTI_* and DYN_MESH_MAX_PER_FRAME in src/geometry/mesh/patch3d.blood.
+enum : uint32_t { PatchMultiTag=0xFFFFFFFEu, PatchMultiMagic=0x424D4431u, PatchMultiMax=256u };
 
 typedef struct {
   Bank bank;

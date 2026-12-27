@@ -99,12 +99,14 @@ static const char *geometry(Bank *b,Input in,const Patch *pose) {
     m->span=(Span){s[k],s[k+1],s[k+2],s[k+3]};
     if (!pt_mesh(m,next.vertices+8*s[k],in.i)) goto oom;
   }
+  next.stream=b->stream; next.stream_cap=b->stream_cap;
   clear(b);
   *b=next;
   return NULL;
 oom:
   clear(&next); return "Scene3D mesh allocation failed";
 }
+#include "dynmesh.h"
 
 static bool lens_valid(const float *c) {
   V a=load3(c+BS_CAM_TARGET_X)-load3(c), b=load3(c+BS_CAM_CLOSE_TARGET_X)-load3(c+BS_CAM_CLOSE_EYE_X);
@@ -156,9 +158,10 @@ const char *pt_prepare(Scene *s,Input in,const Patch *pose,unsigned control) {
   unsigned stride=in.np/records;
   if (in.np%records || stride<CameraWords+DrawWords || (stride-CameraWords)%DrawWords)
     return "inconsistent Scene3D exposure sizes";
-  if (pose && (p[BS_CAM_HISTORY_COUNT] || p[BS_CAM_CLOSE_TAN_HALF_FOV] || p[BS_CAM_HISTORY_EXTRA]))
+  bool multi=pose && pose->mesh==PatchMultiTag;
+  if (pose && (p[BS_CAM_HISTORY_COUNT] || p[BS_CAM_HISTORY_EXTRA] || (!multi && p[BS_CAM_CLOSE_TAN_HALF_FOV])))
     return "sampled mesh needs a single spatial pose";
-  const char *err=geometry(&s->bank,in,pose);
+  const char *err=multi ? overlay_dynamic(&s->bank,in,pose) : geometry(&s->bank,in,pose);
   if (err) return err;
   if (in.nm>UINT32_MAX || (in.nm && !in.maps)) return "invalid Scene3D image bank";
   if ((err=pt_maps(&s->maps,in.maps,in.nm))) return err;
@@ -179,7 +182,7 @@ const char *pt_prepare(Scene *s,Input in,const Patch *pose,unsigned control) {
         if (c[BS_CAM_HISTORY_COUNT] || c[BS_CAM_DI_CANDIDATES] || p[BS_CAM_HISTORY_EXTRA])
           return "grooms require spatial paths without guide reuse";
       }
-      if (pose && q[BS_DRAW_MOTION_SLOT]) return "cannot combine sampled and moving poses";
+      if (pose && !multi && q[BS_DRAW_MOTION_SLOT]) return "cannot combine sampled and moving poses";
       Material m;
       memcpy(&m,q,sizeof m);
       char why[256];

@@ -33,6 +33,12 @@ License: **Apache License, Version 2.0** (reproduced verbatim below from the ups
 The analytic Henyey–Greenstein + Draine approximate Mie scattering phase function for water droplets (fog, clouds, and steam) in `src/mac/shaders/pathtrace_aether_trace_phase.metal.inc` (`ae_hg_draine_params`, `ae_eval_draine_norm`, `ae_sample_draine_cos`; also referenced in `src/mac/shaders/pathtrace_aether_sim.metal.inc`) is adapted from Jendersie and d'Eon (2023), SIGGRAPH 2023 Talks.
 License: **MIT License** (reproduced below).
 
+## Multi-Mesh `DynamicMesh3D` on Linux (`src/linux/trace/dynmesh.h`, `src/linux/trace/scene.c`, `src/linux/trace/world.h`)
+
+The Linux path tracer's multi-mesh `DynamicMesh3D` pose overlay, which reads the pose stream and rebuilds only the meshes whose vertices moved, is based on the design in [`lolwierd/bloodshot`](https://github.com/lolwierd/bloodshot/commit/ea172a7f85a5c2b92a989b5d05f8d8dfa8ae2f73) (commit `ea172a7f85a5c2b92a989b5d05f8d8dfa8ae2f73`), itself a fork of `anomalyco/bloodshot`.
+`Copyright (c) 2026 Anomaly` (the notice in that commit's `LICENSE`)
+License: **MIT License** (reproduced below).
+
 ---
 
 ## SIL Open Font License, Version 1.1

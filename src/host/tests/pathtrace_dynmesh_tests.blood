@@ -354,7 +354,6 @@ test "bloodshot.gpu: 40k-vertex deforming mesh renders 1-pose and 2-pose shutter
 }
 
 test "bloodshot.gpu: multiple dynamic meshes in one frame interleave with static meshes and revert cleanly" {
-    if std.os.target_os() != 1u8 { return }
     provide { Host, ui.WindowHost } {
         let bank = Geometry3D {}
         let wall = bank.add(Mesh3D.panel())
