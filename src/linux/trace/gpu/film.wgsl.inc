@@ -13,8 +13,8 @@ struct Batch {
     stellar:u32, draws:u32, orbit:u32, count:u32,
     coal:u32, clusters:u32, domain:vec4f, mapPitch:f32, pilots:u32,
     mists:u32, contactRange:f32, contactLoss:f32,
-    fogSunInscatter:f32, fogAnisotropy:f32, fogPad:f32,
-    fog0:vec4f, fog1:vec4f,
+    fogSunInscatter:f32, fogAnisotropy:f32, generation:u32,
+    fog0:vec4f, fog1:vec4f, baked:u32,
 }
 struct Object {
     x:vec4f, y:vec4f, z:vec4f, offset:vec4f, base:vec4f,
@@ -33,12 +33,17 @@ struct Pixel {
     total:vec4f, normalZ:vec4f, tintRough:vec4f,
     id:u32, samples:u32, second:f32, third:f32,
     worst:vec4f, next:vec4f,
+    stamp:u32, done:u32,
 }
 @group(0) @binding(0) var<uniform> cam:Batch;
 @group(0) @binding(1) var<storage,read> objects:array<Object>;
 @group(0) @binding(6) var<storage,read> tables:Tables;
 @group(0) @binding(7) var<storage,read_write> pixels:array<Pixel>;
 @group(0) @binding(8) var<storage,read_write> aux:array<vec4f>;
+
+// Set when an input wasn't finished by the pass that owns it. A driver can
+// drop a submission and still signal its fence, so nothing else notices.
+var<private> stale:bool;
 
 const none=0xffffffffu;
 const pi=3.141592653589793;

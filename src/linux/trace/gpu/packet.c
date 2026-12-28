@@ -72,7 +72,7 @@ static bool mat_ext_active(const BsMatExt *ext) {
                  ext->weave_warp || ext->weft_finish || ext->weft_anisotropy!=0.f ||
                  ext->specular_aa!=0.f || ext->sheer || ext->fiber_tt || ext->fiber_tint);
 }
-const char *pt_layout(const Exposure *e,Layout *p) {
+const char *pt_layout(const Exposure *e,unsigned pixels,Layout *p) {
   const World *w=e->world;
   const Bank *bank=w->bank;
   if (w->spheres) return "Scene3D SphereCloud3D is unsupported on wgpu";
@@ -123,7 +123,7 @@ const char *pt_layout(const Exposure *e,Layout *p) {
   p->paged=n>limit || i>limit || v>limit || t>limit;
   // A wide strip can spend more space on halos than on the image. Find
   // an admissible number of rows before committing to a device exposure.
-  p->rows=262144/e->width;
+  p->rows=pixels/e->width;
   if (!p->rows) p->rows=1;
   if (p->rows>e->height) p->rows=e->height;
   while (tile_bytes(e,p->rows)>BS_STORAGE_LIMIT) {
@@ -281,6 +281,23 @@ static const char *atlas(Compute *g,TraceBuffers *b,const World *w,const Layout 
   b->sky=sky ? sky->source : 0;
   return NULL;
 }
+// Forget everything resident. A failed exposure can take its uploads with
+// it, and handles don't survive their device.
+void pt_drop(TraceBuffers *b) {
+  Storage *buffers[]={&b->batch,&b->objects,&b->result,&b->read,&b->aux};
+  for (unsigned j=0;j<sizeof buffers/sizeof *buffers;j++) bs_release(buffers[j]);
+  Table *tables[]={&b->nodes,&b->indices,&b->vertices,&b->atlas};
+  for (unsigned j=0;j<sizeof tables/sizeof *tables;j++) {
+    bs_release(&tables[j]->buffer);
+    if (tables[j]->view) wgpuTextureViewRelease(tables[j]->view);
+    if (tables[j]->texture) wgpuTextureRelease(tables[j]->texture);
+  }
+  if (b->volume.sampler) wgpuSamplerRelease(b->volume.sampler);
+  if (b->volume.view) wgpuTextureViewRelease(b->volume.view);
+  if (b->volume.texture) wgpuTextureRelease(b->volume.texture);
+  free(b->roots);
+  *b=(TraceBuffers){0};
+}
 const char *pt_pack(Compute *gpu,TraceBuffers *b,const World *w,const Layout *plan,Batch *batch) {
   b->nodes.written=b->indices.written=b->vertices.written=b->atlas.written=0;
   const char *err=atlas(gpu,b,w,plan);
@@ -293,7 +310,6 @@ const char *pt_pack(Compute *gpu,TraceBuffers *b,const World *w,const Layout *pl
   batch->contact_loss=w->contact_loss;
   batch->fog_sun_inscatter=w->fog_sun_inscatter;
   batch->fog_anisotropy=w->fog_anisotropy;
-  batch->fog_pad=0.f;
   batch->fog0=w->fog0;
   batch->fog1=w->fog1;
   batch->lights=w->light_count;
@@ -341,6 +357,8 @@ size_t pt_tile(const Exposure *e,Batch *t) {
     t->di_rows=last-t->di_origin;
     t->di_fields=pt_fields(e);
     words+=(size_t)t->di_rows*width*t->di_fields*sizeof(Reservoir)/sizeof(V4);
+    // One completion stamp per pixel, four to a word.
+    words+=((size_t)t->di_rows*width+3)/4;
   }
   t->backdrop=UINT32_MAX;
   if (e->backdrop) {

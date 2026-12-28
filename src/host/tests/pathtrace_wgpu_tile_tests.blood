@@ -1,5 +1,14 @@
-/// Hermetic C23 regression tests for wgpu path-tracer tile budgeting, uniform
-/// stride alignment, adapter classification, and incomplete-tile diagnostics.
+/// The Linux wgpu tracer splits an exposure into strips and sample batches, one GPU submission each:
+/// - strip and batch sizes never change a bit of the image, for spatial, probe and reservoir,
+///   and temporal exposures;
+/// - a submission that a driver drops while reporting success fails the exposure, whichever pass it
+///   carried, and the next exposure in the process is exact again;
+/// - a lost device is reported and replaced;
+/// - custom stamps keep their handles across that replacement;
+/// - GPU failures never turn into CPU pixels, under `wgpu` or `auto`.
+///
+/// A hermetic C23 harness covers what a software adapter can't reach: tile and batch budgets,
+/// uniform stride alignment, adapter classification and incomplete-tile diagnostics.
 namespace bloodshot
 
 priv const WGPU_TILE_C23_HARNESS: str = """
@@ -42,7 +51,7 @@ int main(void) {
     pt_tile_budget(320u, 180u, true, &rows, &group);
     assert(rows == 180u && group == 4u);
 
-    // Uniform offset alignment stride (sizeof(Batch) == 512).
+    // Uniform offset alignment stride.
     assert(pt_batch_stride(512u, 0u) == 512u);
     assert(pt_batch_stride(512u, 1u) == 512u);
     assert(pt_batch_stride(512u, 16u) == 512u);
@@ -66,6 +75,11 @@ int main(void) {
     assert(strstr(msg, "tile y=136") != NULL);
     assert(strstr(msg, "pixel (42,139)") != NULL);
     assert(strstr(msg, "samples=99, expected 1..48") != NULL);
+    assert(strstr(msg, "BLOODSHOT_TRACE=cpu") != NULL);
+
+    pt_format_stale_tile(msg, sizeof msg, 136u, 1920u, 1920u * 3u + 42u, 16u, 48u);
+    assert(strstr(msg, "incomplete wgpu path tile (tile y=136, pixel (42,139)") == msg);
+    assert(strstr(msg, "stale completion stamp 16 of 48") != NULL);
     assert(strstr(msg, "BLOODSHOT_TRACE=cpu") != NULL);
 
     assert(strstr(PT_WGPU_DISPATCH_FAILED, "BLOODSHOT_TRACE=cpu") != NULL);
@@ -240,6 +254,9 @@ test "bloodshot.gpu: wgpu tile policy caps integrated GPU batches and formats di
         assert compute_c.contains("WGPUPowerPreference_HighPerformance")
         assert compute_c.contains("dd.uncapturedErrorCallbackInfo.userdata1=&tls_compute;")
         assert !compute_c.contains("WGPUErrorFilter_Internal")
+        // Visits devices abandoned after a loss, and wgpu-native aborts on their fences.
+        assert !compute_c.contains("wgpuInstanceProcessEvents(")
+        assert !dispatch_c.contains("wgpuInstanceProcessEvents(")
 
         let probe = std.sys.command("clang")
         probe.args = ["--version"]
@@ -262,5 +279,280 @@ test "bloodshot.gpu: wgpu tile policy caps integrated GPU batches and formats di
         let run = std.sys.command(bin)
         let run_out = std.sys.Process.run_status(run)?
         assert run_out.status is std.sys.Exit.Code { code: 0u8 }
+    }
+}
+
+priv const TILE_W: u32 = 96u32
+priv const TILE_H: u32 = 64u32
+priv const TILE_SPP: u32 = 20u32
+priv const TILE_ROLE: str = "BLOODSHOT_WGPU_TILE_ROLE"
+
+priv struct TileChild {
+    /// `<scene>` renders once. `<scene>+retry` renders twice and reports each outcome.
+    priv role: str
+    priv out: str = "target/wgpu_tile_unread.bin"
+    priv mode: str = "wgpu"
+    priv env: Vec<str> = []
+}
+
+priv fn tile_scene(kind: str, frame: u64) -> (Geometry3D, Scene3D) {
+    let g = Geometry3D {}
+    let ball = g.add(Mesh3D.sphere(0.6, 3))
+    let panel = g.add(Mesh3D.panel())
+    let s = Scene3D {}
+    let base = Trace3D { sample_key: .Some(11u64), spp: TILE_SPP, bounces: 4u32, environment: v3(0.10, 0.12, 0.16) }
+    let trace = if kind == "fields" {
+        Trace3D {
+            candidates: 4u32, neighbours: 4u32
+            probes: ProbeGrid3D {
+                origin: v3(-2.0, -0.6, -2.0), spacing: 1.0
+                width: 5u32, height: 3u32, depth: 5u32, iterations: 3u32
+            }
+            ..base
+        }
+    } else if kind == "temporal" {
+        Trace3D {
+            sample_key: .None, spp: 6u32
+            temporal: .Some(Temporal3D { frame, history: 3u32, edge_spp: 14u32, spatial_passes: 2u32 })
+            ..base
+        }
+    } else {
+        Trace3D { adaptive_error: 0.05, min_spp: 6u32, opaque_spp: 13u32, denoise_passes: 2u32, ..base }
+    }
+    s.begin(Camera3D { eye: v3(0.0, 0.8, 4.0), target: v3(0.0, 0.0, 0.0), focus_distance: 4.0, fov_y_deg: 42.0 }, trace)
+    s.instance(panel, Transform3D.at(v3(0.0, -0.6, 0.0)).pitch(-std.f32.PI * 0.5).scaled(6.0, 6.0, 1.0),
+        Material3D { albedo: v3(0.6, 0.55, 0.5), roughness: 0.8 })
+    s.instance(ball, Transform3D.at(v3(-0.7, 0.0, 0.0)), Material3D { albedo: v3(0.8, 0.2, 0.1), roughness: 0.3 })
+    s.instance(ball, Transform3D.at(v3(0.7, 0.0, 0.3)), if kind == "spatial" {
+        Material3D { ior: 1.5, roughness: 0.0 }
+    } else {
+        Material3D { albedo: v3(0.9, 0.9, 0.9), metallic: 1.0, roughness: 0.2 }
+    })
+    s.softbox(panel, v3(0.0, 3.0, 1.5), v3(1.2, 0.0, 0.0), v3(0.0, 0.0, 1.2), v3(12.0, 11.0, 9.0))
+    (move g, move s)
+}
+
+priv fn tile_render(kind: str, out: str) needs { Host, std.sys.Fs } fails { Error, std.sys.IoError } {
+    let (g, s) = tile_scene(kind, 7u64)
+    if kind == "temporal" {
+        for frame in [6u64, 5u64] {
+            let (_, past) = tile_scene(kind, frame)
+            assert append_previous(mut s, past)
+        }
+    }
+    let px = trace_size(g, s, TILE_W, TILE_H)?
+    let bytes = std.bytes.Bytes.new()
+    for x in px { bytes.push_u32_le(std.f32.to_bits(x)) }
+    std.sys.Fs.write(out, bytes.into_vec())?
+}
+
+/// The device is lost under the first dispatch. The same handle must paint on its successor.
+priv fn tile_stamp() needs { Host } {
+    let source = """
+        kernel void tile_ink(device uchar4 *img [[buffer(0)]], constant BmCustomUni &u [[buffer(1)]],
+            uint2 gid [[thread_position_in_grid]]) { img[gid.y * u.stride + gid.x] = uchar4(40, 80, 240, 255); }
+        """
+    let spec = bloodshot.gpu.CustomShaderSpec { id: 901u32, name: "tile_ink", entry: "tile_ink", msl: source }
+    let ink = Host.shader_compile_msl(spec.source(), spec.entry)
+    assert ink != 0u64
+    let pixels = Vec.filled<u8>(16 * 16 * 4, 0u8)
+    let out = pixels.slice_mut(0, pixels.len())
+    let zero = bloodshot.gpu.CustomParams.zero()
+    assert Host.shader_dispatch_custom(mut out, 16u32, 16u32, 1.0, ink, 0.0, 0.0, 16.0, 16.0, 0.0, 1.0, zero.raw()) == 0
+    assert Host.shader_dispatch_custom(mut out, 16u32, 16u32, 1.0, ink, 0.0, 0.0, 16.0, 16.0, 0.0, 1.0, zero.raw()) == 1
+    assert out[1020] == 40u8 && out[1021] == 80u8 && out[1022] == 240u8
+}
+
+/// Runs the child half of a test. False in the parent.
+priv fn tile_child() -> bool needs { Host, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { Error, std.sys.IoError } {
+    let role = std.sys.Env.var(TILE_ROLE) ?? ""
+    if role.is_empty() { return false }
+    let out = std.sys.Env.var("BLOODSHOT_WGPU_TILE_OUT") ?? "target/wgpu_tile_unread.bin"
+    if role == "stamp" {
+        tile_stamp()
+        return true
+    }
+    if !role.ends_with("+retry") {
+        tile_render(role, out)?
+        return true
+    }
+    let kind = role[0..role.len() - 6].clone()
+    for turn in ["FIRST", "SECOND"] {
+        try {
+            tile_render(kind, out)?
+            std.sys.Stdio.eprintln("$turn ok")
+        } catch {
+            Error { detail, .. } => std.sys.Stdio.eprintln("$turn failed: $detail")
+            _ => ?
+        }
+    }
+    true
+}
+
+priv fn tile_spawn(child: TileChild) -> str
+    needs { std.sys.Env, std.sys.Process, std.sys.Stdio } fails { Error, std.sys.IoError } {
+    let cmd = std.sys.command("/usr/bin/env")
+    cmd.args = [
+        "-u", "BLOODSHOT_STRIP_PIXELS", "-u", "BLOODSHOT_BATCH_SPP", "-u", "BLOODSHOT_TRACE_FAULT"
+        "-u", "BLOODSHOT_AOV_DIR", "BLOODSHOT_GPU_INFO=1"
+        "BLOODSHOT_TRACE=${child.mode}", "$TILE_ROLE=${child.role}", "BLOODSHOT_WGPU_TILE_OUT=${child.out}"
+    ]
+    cmd.args.append_cloned(child.env)
+    cmd.args.push(std.sys.Process.self_path()?)
+    cmd.args.append_move(std.os.args())
+    let out = std.sys.Process.run_status(cmd)?
+    if !(out.status is std.sys.Exit.Code { code: 0u8 }) {
+        std.sys.Stdio.eprintln("child ${child.role}: ${out.stdout}\n${out.stderr}")
+        fail err(ErrorKind.Host, "tile child ${child.role} failed")
+    }
+    out.stderr
+}
+
+priv fn tile_check_sizes(kind: str)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { Error, std.sys.IoError } {
+    std.sys.Fs.make_dir_all("target")?
+    let path = "target/wgpu_tile_${kind}.bin"
+    let hw = tile_auto_is_wgpu()?
+    // One strip and one batch is the reference: no chunking at all.
+    let _ = tile_spawn(TileChild { role: kind.clone(), out: path.clone()
+        env: ["BLOODSHOT_STRIP_PIXELS=262144", "BLOODSHOT_BATCH_SPP=1024"] })?
+    let whole = std.sys.Fs.read(path)?
+    let sizes: Vec<Vec<str>> = [
+        [],
+        ["BLOODSHOT_STRIP_PIXELS=2016", "BLOODSHOT_BATCH_SPP=3"],
+        ["BLOODSHOT_STRIP_PIXELS=700", "BLOODSHOT_BATCH_SPP=1"],
+        ["BLOODSHOT_STRIP_PIXELS=1", "BLOODSHOT_BATCH_SPP=7"],
+    ]
+    // Software Vulkan JIT-compiles every child from cold; cover multi-strip + multi-batch and 1-row strips.
+    let picks: Vec<u64> = if hw { [0, 1, 2, 3] } else { [1, 3] }
+    for i in picks {
+        let log = tile_spawn(TileChild { role: kind.clone(), out: path.clone(), env: sizes[i].clone() })?
+        assert log.contains("trace: wgpu ")
+        assert !log.contains("trace: CPU")
+        if i == 1 { assert log.contains(" 4 strips, ") }
+        if kind == "temporal" { assert log.contains(" 2 prior, 0/3 hits") }
+        if i == 3 { assert log.contains(" 64 strips, ") }
+        let split = std.sys.Fs.read(path)?
+        if !std.bytes.eq(whole.view_of(), split.view_of()) { fail err(ErrorKind.Host, "$kind: size set $i changed the image") }
+    }
+}
+
+test "bloodshot.gpu: wgpu strip and batch sizes keep adaptive denoised glass bit-exact" {
+    if std.os.target() != .Linux { return }
+    provide { Host, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemStdio } {
+        if tile_child()? { return }
+        tile_check_sizes("spatial")?
+    }
+}
+
+test "bloodshot.gpu: wgpu strip and batch sizes keep probes and reservoirs bit-exact" {
+    if std.os.target() != .Linux { return }
+    provide { Host, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemStdio } {
+        if tile_child()? { return }
+        tile_check_sizes("fields")?
+    }
+}
+
+test "bloodshot.gpu: wgpu strip and batch sizes keep temporal budgets bit-exact" {
+    if std.os.target() != .Linux { return }
+    provide { Host, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemStdio } {
+        if tile_child()? { return }
+        tile_check_sizes("temporal")?
+    }
+}
+
+/// Faults submission `n` of `kind` and checks the report, the retry and that no CPU pixel appears.
+priv fn tile_check_fault(kind: str, fault: str, mode: str, expect: str, whole: [u8])
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { Error, std.sys.IoError } {
+    let path = "target/wgpu_tile_${kind}_${fault[0..4]}.bin"
+    let log = tile_spawn(TileChild { role: "$kind+retry", out: path.clone(), mode: mode.clone()
+        env: ["BLOODSHOT_STRIP_PIXELS=3072", "BLOODSHOT_BATCH_SPP=7", "BLOODSHOT_TRACE_FAULT=$fault"] })?
+    if !log.contains(expect) || !log.contains("SECOND ok") || log.contains("trace: CPU") || log.contains("falling back") {
+        std.sys.Stdio.eprintln(log)
+        fail err(ErrorKind.Host, "$kind $mode $fault: wanted '$expect'")
+    }
+    let again = std.sys.Fs.read(path)?
+    if !std.bytes.eq(whole, again.view_of()) { fail err(ErrorKind.Host, "$kind $mode $fault: retry differs") }
+}
+
+/// `auto` only chooses a hardware adapter. On a software one it traces on the CPU instead.
+priv fn tile_auto_is_wgpu() -> bool
+    needs { std.sys.Env, std.sys.Process, std.sys.Stdio } fails { Error, std.sys.IoError } {
+    !tile_spawn(TileChild { role: "spatial", mode: "auto" })?.contains("trace: CPU (software adapter")
+}
+
+priv fn tile_whole(kind: str, tag: str) -> Vec<u8>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { Error, std.sys.IoError } {
+    std.sys.Fs.make_dir_all("target")?
+    let path = "target/wgpu_tile_${kind}_${tag}.bin"
+    let _ = tile_spawn(TileChild { role: kind.clone(), out: path.clone() })?
+    std.sys.Fs.read(path)?
+}
+
+test "bloodshot.gpu: a dropped wgpu submission fails the exposure whichever pass it carried" {
+    if std.os.target() != .Linux { return }
+    provide { Host, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemStdio } {
+        if tile_child()? { return }
+        let hw = tile_auto_is_wgpu()?
+        let whole = tile_whole("fields", "drop")?
+        // Three probe bakes, then two strips of one reservoir pass and three batches (7+7+6 spp).
+        // Software adapters test one pass of each kind (bake, seed, mid-batch); hardware sweeps all 11.
+        let drops: Vec<u32> = if hw { [1u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32, 8u32, 9u32, 10u32, 11u32] } else { [1u32, 4u32, 6u32] }
+        for n in drops {
+            tile_check_fault("fields", "drop:$n", "wgpu", "FIRST failed: Scene3D probe failed: incomplete wgpu path tile", whole.view_of())?
+        }
+        if hw {
+            tile_check_fault("fields", "drop:6", "auto", "FIRST failed: Scene3D probe failed: incomplete wgpu path tile", whole.view_of())?
+        }
+        // The twelfth submission belongs to the retry, so the first exposure stands.
+        let late = tile_spawn(TileChild { role: "fields+retry", env: [
+            "BLOODSHOT_STRIP_PIXELS=3072", "BLOODSHOT_BATCH_SPP=7", "BLOODSHOT_TRACE_FAULT=drop:12"
+        ] })?
+        assert late.contains("FIRST ok") && late.contains("SECOND failed: Scene3D probe failed: incomplete wgpu path tile")
+    }
+}
+
+test "bloodshot.gpu: a dropped wgpu temporal batch never reaches the history" {
+    if std.os.target() != .Linux { return }
+    provide { Host, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemStdio } {
+        if tile_child()? { return }
+        let hw = tile_auto_is_wgpu()?
+        let whole = tile_whole("temporal", "drop")?
+        // The frame and two priors, each two strips of two batches.
+        let drops: Vec<u32> = if hw {
+            [1u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32, 8u32, 9u32, 10u32, 11u32, 12u32]
+        } else { [1u32, 5u32, 10u32] }
+        for n in drops {
+            tile_check_fault("temporal", "drop:$n", "wgpu", "FIRST failed: Scene3D probe failed: incomplete wgpu path tile", whole.view_of())?
+        }
+    }
+}
+
+test "bloodshot.gpu: a lost wgpu device is reported and replaced without CPU pixels" {
+    if std.os.target() != .Linux { return }
+    provide { Host, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemStdio } {
+        if tile_child()? { return }
+        let hw = tile_auto_is_wgpu()?
+        let whole = tile_whole("fields", "lose")?
+        let losses: Vec<u32> = if hw { [1u32, 4u32, 6u32, 7u32, 11u32] } else { [1u32, 6u32] }
+        for n in losses {
+            tile_check_fault("fields", "lose:$n", "wgpu", "FIRST failed: Scene3D probe failed: wgpu device lost", whole.view_of())?
+        }
+        // auto chooses a backend by adapter. A failure on a chosen GPU stays a failure.
+        if hw {
+            tile_check_fault("fields", "lose:6", "auto", "FIRST failed: Scene3D probe failed: wgpu device lost", whole.view_of())?
+        }
+        for mode in ["wgpu", "auto"] {
+            let log = tile_spawn(TileChild { role: "spatial+retry", mode: mode.clone(), env: ["BLOODSHOT_BATCH_SPP=0"] })?
+            assert log.contains("SECOND failed: Scene3D probe failed: BLOODSHOT_BATCH_SPP must be 1 to 1024")
+        }
+    }
+}
+
+test "bloodshot.gpu: a custom stamp keeps its handle across a lost wgpu device" {
+    if std.os.target() != .Linux { return }
+    provide { Host, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemStdio } {
+        if tile_child()? { return }
+        assert tile_spawn(TileChild { role: "stamp", env: ["BLOODSHOT_TRACE_FAULT=lose:1"] })?.contains("creating a new device")
     }
 }

@@ -17,6 +17,7 @@ typedef struct {
   WGPUSampler linear;
   WGPUComputePipeline reduce;
   Storage scratch;
+  uint64_t epoch;
 } Volume;
 static _Thread_local Volume active;
 
@@ -54,7 +55,9 @@ bool stamp_volume_prepare(Compute *g,Work *args) {
   for (int j=0;j<2;j++)
     args->plane[j]=(Plane){Width,Height,0,(Depth<<8)|Levels};
   Volume *v=&active;
-  if (v->reduce) return true;
+  if (v->reduce && v->epoch==g->epoch) return true;
+  release(v);
+  v->epoch=g->epoch;
   if (!bs_reserve(g,&v->scratch,8ull*Width*Height*Depth,
                   WGPUBufferUsage_Storage|WGPUBufferUsage_CopySrc|WGPUBufferUsage_CopyDst))
     return stamp_error(g->error);

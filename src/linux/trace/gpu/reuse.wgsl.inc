@@ -3,6 +3,15 @@
 fn fieldIndex(p:vec2u,lane:u32)->u32 {
     return cam.diBase+2u*((lane*cam.diRows+(p.y-cam.diOrigin))*cam.size.x+p.x);
 }
+// The stamps follow the reservoirs, one component per pixel.
+fn stampIndex(p:vec2u)->vec2u {
+    let i=(p.y-cam.diOrigin)*cam.size.x+p.x;
+    return vec2u(cam.diBase+2u*cam.diFields*cam.diRows*cam.size.x+i/4u,i%4u);
+}
+fn checkSeed(p:vec2u) {
+    let at=stampIndex(p);
+    if(aux[at.x][at.y]!=f32(cam.generation)) {stale=true;}
+}
 // Material support, independent of the candidate. See reservoir.c.
 const supportMask=1023u;
 fn support(s:Surface,l:Closure)->u32 {
@@ -17,6 +26,11 @@ fn support(s:Surface,l:Closure)->u32 {
 fn seed(@builtin(global_invocation_id) id:vec3u) {
     if(id.x>=cam.size.x || id.y>=cam.diRows) {return;}
     let p=vec2u(id.x,id.y+cam.diOrigin);
+    reservoirs(p);
+    let at=stampIndex(p);
+    aux[at.x][at.y]=f32(cam.generation);
+}
+fn reservoirs(p:vec2u) {
     let pixel=p.y*cam.size.x+p.x;
     let l=lens(.5);
     let r=pinhole(l,p);
@@ -71,6 +85,7 @@ fn direct(s:Surface,l:Closure,n:Net,key:u32,time:f32,last:bool,p:vec2u,dist:f32)
                 q+=vec2i(i32(h%13u)-6,i32((h>>16u)%13u)-6);
                 if(any(q<vec2i(0)) || any(q>=vec2i(cam.size))) {continue;}
             }
+            checkSeed(vec2u(q));
             let ix=fieldIndex(vec2u(q),n.sample%cam.diFields);
             let coord=aux[ix];let geo=aux[ix+1u];
             if(coord.w<=0. || (bitcast<u32>(geo.w)&supportMask)!=code ||

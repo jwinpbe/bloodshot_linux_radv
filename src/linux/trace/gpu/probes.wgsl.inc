@@ -3,6 +3,10 @@
 fn gridIndex(index:u32,iteration:u32)->u32 {
     return (index+(iteration&1u)*cam.cells)*8u;
 }
+fn checkProbe(offset0:u32,iteration:u32) {
+    let v=aux[offset0+7u];
+    if(v.z!=f32(cam.baked) || v.w!=f32(iteration)) {stale=true;}
+}
 fn probeWeight(p:vec3f,normal0:vec3f)->f32 {
     if(cam.cells==0u) {return 0.;}
     let coord=(p-cam.lattice.xyz)/cam.lattice.w+.16*normal0;
@@ -26,6 +30,7 @@ fn gather(p:vec3f,normal0:vec3f,iteration:u32)->vec3f {
         let q=cell0+bit;let weights=select(1.-f,f,bit>vec3f(0));
         let index=u32(q.x+cam.probes.x*(q.y+cam.probes.y*q.z));
         let i=gridIndex(index,iteration);
+        checkProbe(i,iteration);
         let delta=(coord-q)*cam.lattice.w;
         let distance0=max(.00001,length(delta));
         let direction=delta/distance0;
@@ -91,6 +96,8 @@ fn bake(@builtin(global_invocation_id) id:vec3u) {
     let size=vec3u(cam.probes.xyz);
     if(any(id>=size)) {return;}
     let index=id.x+size.x*(id.y+size.y*id.z);
+    // Chain every probe, even one whose rays never read the last bank.
+    if(cam.iteration>0u) {checkProbe(gridIndex(index,cam.iteration-1u),cam.iteration-1u);}
     let origin=cam.lattice.xyz+cam.lattice.w*vec3f(id);
     var face:array<vec4f,6>;
     var mass:array<f32,6>;
@@ -119,5 +126,5 @@ fn bake(@builtin(global_invocation_id) id:vec3u) {
         second[i]/=mass[i];
     }
     aux[offset0+6u]=vec4f(second[0],second[1],second[2],second[3]);
-    aux[offset0+7u]=vec4f(second[4],second[5],0,0);
+    aux[offset0+7u]=vec4f(second[4],second[5],f32(cam.baked),select(f32(cam.iteration),-1.,stale));
 }

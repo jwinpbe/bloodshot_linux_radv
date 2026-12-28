@@ -12,6 +12,7 @@ extern bool bs_win_wgpu_borrow(WGPUInstance *instance, WGPUDevice *device,
                                size_t error_cap);
 
 Compute *bs_compute(void) {
+  static atomic_uint_fast64_t epochs;
   static _Thread_local Compute g;
   if (g.device && g.queue) {
     g.error[0] = 0;
@@ -25,7 +26,9 @@ Compute *bs_compute(void) {
     g = (Compute){.software = true};
     snprintf(g.error, sizeof g.error, "%s",
              reason[0] ? reason : "cannot borrow the Windows canvas device");
+    return &g;
   }
+  g.epoch = atomic_fetch_add_explicit(&epochs, 1, memory_order_relaxed) + 1;
   return &g;
 }
 

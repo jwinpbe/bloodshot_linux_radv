@@ -537,10 +537,25 @@ fn trace(@builtin(workgroup_id) block:vec3u,@builtin(local_invocation_index) lan
     var pixel:Pixel;
     var gpix:Pixel;
     var mpix:Pixel;
-    if(cam.first!=0u || cam.history.y>0.) {pixel=pixels[i];}
-    else {
+    if(cam.first!=0u || cam.history.y>0.) {
+        // Resume only this strip's own pixel, at the sample it stopped at.
+        pixel=pixels[i];
+        stale=pixel.stamp!=cam.generation || pixel.done!=cam.first;
+    } else {
         pixel.samples=budget(p);
         if(hasStar && cam.stellar!=0u) {pixel.samples=limb(p,pixel.samples);}
+    }
+    pixel.stamp=cam.generation;
+    if(cam.first==0u) {
+        // Scene uploads travel with the first submission. Check the
+        // prepasses here even if no ray of this pixel reads their output.
+        if(hasGrid && cam.cells!=0u) {let last=u32(cam.probes.w)-1u;checkProbe(gridIndex(0u,last),last);}
+        if(hasDI && cam.diFields>0u) {checkSeed(p);}
+    }
+    if(stale) {
+        pixel.done=none;
+        pixels[i]=pixel;
+        return;
     }
     if(split && cam.first!=0u) {gpix=pixels[i+strip];}
     if(hasMedia && cam.first!=0u) {mpix=pixels[i+moff];}
@@ -641,6 +656,7 @@ fn trace(@builtin(workgroup_id) block:vec3u,@builtin(local_invocation_index) lan
             mpix.tintRough=vec4f(saturate(mpix.tintRough.xyz/count),0.);
         }
     }
+    pixel.done=select(cam.end,none,stale);
     pixels[i]=pixel;
     if(split) {pixels[i+strip]=gpix;}
     if(hasMedia) {pixels[i+moff]=mpix;}

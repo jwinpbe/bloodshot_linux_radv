@@ -11,7 +11,7 @@ typedef struct {
   Compute *gpu;
   WGPUAdapter adapter;
   atomic_bool done;
-  bool ok,poll;
+  bool ok;
 } Wait;
 
 static size_t view_len(WGPUStringView msg) {
@@ -28,11 +28,13 @@ static void finish(Wait *w,bool ok,WGPUStringView msg,const char *reason) {
   if (!ok) explain(w->gpu,msg,reason);
   atomic_store_explicit(&w->done,true,memory_order_release);
 }
-static bool is_lost(Compute *gpu);
+static bool is_lost(Compute *gpu) { return atomic_load_explicit(&gpu->lost,memory_order_acquire); }
 static bool wait(Wait *w) {
   while (!atomic_load_explicit(&w->done,memory_order_acquire)) {
-    if (w->poll) wgpuDevicePoll(w->gpu->device,true,NULL);
-    if (w->gpu->instance) wgpuInstanceProcessEvents(w->gpu->instance);
+    // Never process instance events: that also visits devices lost earlier,
+    // and wgpu-native aborts on their dead fences. It answers adapter and
+    // device requests before they return, so those need no pump.
+    if (w->gpu->device) wgpuDevicePoll(w->gpu->device,true,NULL);
   }
   return w->ok && !is_lost(w->gpu);
 }
@@ -40,34 +42,18 @@ static bool wait(Wait *w) {
 #include "compute_instance.h"
 typedef struct {
   Compute gpu;
-  atomic_int lost; // 0 = live, 1 = recording message, 2 = latched
-  char lost_msg[sizeof ((Compute *)0)->error];
   // wgpu-native v29 rejects the internal error-scope filter, so driver-level
   // internal errors only arrive through the uncaptured callback.
   atomic_int uncaptured; // 0 = none, 1 = recording message, 2 = latched
   char uncaptured_msg[sizeof ((Compute *)0)->error];
 } ComputeSlot;
 static _Thread_local ComputeSlot tls_compute;
-static bool is_lost(Compute *gpu) {
-  if (gpu!=&tls_compute.gpu) return false;
-  int st=atomic_load_explicit(&tls_compute.lost,memory_order_acquire);
-  if (!st) return false;
-  if (st==2 && tls_compute.lost_msg[0])
-    memcpy(gpu->error,tls_compute.lost_msg,sizeof gpu->error);
-  else if (!gpu->error[0])
-    strcpy(gpu->error,"wgpu compute device lost");
-  return true;
-}
 static bool take_uncaptured(Compute *gpu) {
   if (gpu!=&tls_compute.gpu) return false;
   int st=atomic_load_explicit(&tls_compute.uncaptured,memory_order_acquire);
   if (!st) return false;
-  if (!gpu->error[0]) {
-    if (st==2 && tls_compute.uncaptured_msg[0])
-      memcpy(gpu->error,tls_compute.uncaptured_msg,sizeof gpu->error);
-    else
-      strcpy(gpu->error,"wgpu: uncaptured compute error");
-  }
+  if (!gpu->error[0])
+    strcpy(gpu->error,st==2 ? tls_compute.uncaptured_msg : "wgpu: uncaptured compute error");
   if (st==2) atomic_store_explicit(&tls_compute.uncaptured,0,memory_order_release);
   return true;
 }
@@ -83,65 +69,63 @@ static void device(WGPURequestDeviceStatus st,WGPUDevice d,WGPUStringView msg,vo
   else if (d) wgpuDeviceRelease(d);
   finish(w,ok,msg,"cannot create Vulkan compute device: ");
 }
-static void device_lost(WGPUDevice const *,WGPUDeviceLostReason reason,WGPUStringView m,void *ctx,void *) {
-  if (reason==WGPUDeviceLostReason_Destroyed ||
-      reason==WGPUDeviceLostReason_CallbackCancelled ||
-      reason==WGPUDeviceLostReason_FailedCreation)
-    return;
-  ComputeSlot *slot=ctx;
-  if (!slot) return;
-  int expected=0;
-  if (!atomic_compare_exchange_strong_explicit(&slot->lost,&expected,1,memory_order_acq_rel,memory_order_acquire))
-    return;
-  const char *prefix="wgpu compute device lost";
-  size_t len=m.data ? (m.length==WGPU_STRLEN ? strlen(m.data) : m.length) : 0;
-  if (len) {
-    size_t max_msg=sizeof slot->lost_msg-strlen(prefix)-3;
-    if (len>max_msg) len=max_msg;
-    snprintf(slot->lost_msg,sizeof slot->lost_msg,"%s: %.*s",prefix,(int)len,m.data);
-  } else {
-    snprintf(slot->lost_msg,sizeof slot->lost_msg,"%s (reason=%u)",prefix,(unsigned)reason);
-  }
-  fprintf(stderr,"%s\n",slot->lost_msg);
-  atomic_store_explicit(&slot->lost,2,memory_order_release);
-}
-static void uncaptured(WGPUDevice const *,WGPUErrorType type,WGPUStringView m,void *ctx,void *) {
+// Like a loss, a late error from a replaced device can't fail its successor.
+static void uncaptured(WGPUDevice const *,WGPUErrorType type,WGPUStringView m,void *ctx,void *epoch) {
   if (type==WGPUErrorType_NoError) return;
   size_t len=view_len(m);
   fprintf(stderr,"wgpu compute: %.*s\n",(int)(len<4096 ? len : 4096),m.data ? m.data : "");
   ComputeSlot *slot=ctx;
-  if (!slot) return;
+  if ((uintptr_t)epoch!=(uintptr_t)slot->gpu.epoch) return;
   int expected=0;
   if (!atomic_compare_exchange_strong_explicit(&slot->uncaptured,&expected,1,memory_order_acq_rel,memory_order_acquire))
     return;
   if (len) {
-    size_t max_msg=sizeof slot->uncaptured_msg-7;
-    if (len>max_msg) len=max_msg;
+    size_t most=sizeof slot->uncaptured_msg-7;
+    if (len>most) len=most;
     snprintf(slot->uncaptured_msg,sizeof slot->uncaptured_msg,"wgpu: %.*s",(int)len,m.data);
   } else {
     snprintf(slot->uncaptured_msg,sizeof slot->uncaptured_msg,"wgpu: uncaptured error (type=%u)",(unsigned)type);
   }
   atomic_store_explicit(&slot->uncaptured,2,memory_order_release);
 }
+// wgpu-native reports a real loss with reason Destroyed, so the reason
+// can't tell one from the other. A late report from a replaced device can't
+// fail its successor: the epoch must match.
+static void device_lost(WGPUDevice const *,WGPUDeviceLostReason,WGPUStringView m,void *ctx,void *epoch) {
+  Compute *g=ctx;
+  if ((uintptr_t)epoch!=(uintptr_t)g->epoch) return;
+  atomic_store_explicit(&g->lost,true,memory_order_release);
+  g->error[0]=0;
+  explain(g,m,"wgpu device lost: ");
+}
 Compute *bs_compute(void) {
+  static atomic_uint_fast64_t epochs;
   Compute *g=&tls_compute.gpu;
-  if (is_lost(g)) {
-    if (g->queue) { wgpuQueueRelease(g->queue); g->queue=NULL; }
-    if (g->device) { wgpuDeviceRelease(g->device); g->device=NULL; }
-    if (g->instance) { wgpuInstanceRelease(g->instance); g->instance=NULL; }
-    return g;
-  }
-  if (g->device) {
+  if (g->device && !is_lost(g)) {
     g->error[0]=0;
     int latched=2;
     atomic_compare_exchange_strong_explicit(&tls_compute.uncaptured,&latched,0,memory_order_acq_rel,memory_order_acquire);
     return g;
   }
+  if (g->device) {
+    // Abandon a lost device: releasing it waits on its fence, which
+    // aborts the process. Keep the instance so that handles made on the old
+    // device fail validation on the new one instead of aliasing its objects.
+    fprintf(stderr,"%s; creating a new device\n",g->error[0] ? g->error : "wgpu device lost");
+    g->device=NULL;
+    g->queue=NULL;
+    g->error[0]=0;
+  }
   if (g->error[0]) return g;
-  WGPUInstanceDescriptor desc;
-  WGPUInstanceExtras extras;
-  bs_configure_compute_instance(&desc,&extras,getenv("WGPU_ALLOW_UNDERLYING_NONCOMPLIANT_ADAPTER"));
-  g->instance=wgpuCreateInstance(&desc);
+  atomic_store_explicit(&g->lost,false,memory_order_release);
+  g->epoch=atomic_fetch_add_explicit(&epochs,1,memory_order_relaxed)+1;
+  atomic_store_explicit(&tls_compute.uncaptured,0,memory_order_release);
+  if (!g->instance) {
+    WGPUInstanceDescriptor desc;
+    WGPUInstanceExtras extras;
+    bs_configure_compute_instance(&desc,&extras,getenv("WGPU_ALLOW_UNDERLYING_NONCOMPLIANT_ADAPTER"));
+    g->instance=wgpuCreateInstance(&desc);
+  }
   if (!g->instance) { strcpy(g->error,"cannot initialize wgpu"); return g; }
   WGPURequestAdapterOptions options=WGPU_REQUEST_ADAPTER_OPTIONS_INIT;
   options.backendType=WGPUBackendType_Vulkan;
@@ -168,11 +152,13 @@ Compute *bs_compute(void) {
     if (getenv("BLOODSHOT_GPU_INFO")) fprintf(stderr,"compute: %s\n",g->adapter);
   } else g->software=true;
   WGPUDeviceDescriptor dd=WGPU_DEVICE_DESCRIPTOR_INIT;
-  dd.deviceLostCallbackInfo.mode=WGPUCallbackMode_AllowSpontaneous;
-  dd.deviceLostCallbackInfo.callback=device_lost;
-  dd.deviceLostCallbackInfo.userdata1=&tls_compute;
   dd.uncapturedErrorCallbackInfo.callback=uncaptured;
   dd.uncapturedErrorCallbackInfo.userdata1=&tls_compute;
+  dd.uncapturedErrorCallbackInfo.userdata2=(void *)(uintptr_t)g->epoch;
+  dd.deviceLostCallbackInfo.mode=WGPUCallbackMode_AllowSpontaneous;
+  dd.deviceLostCallbackInfo.callback=device_lost;
+  dd.deviceLostCallbackInfo.userdata1=g;
+  dd.deviceLostCallbackInfo.userdata2=(void *)(uintptr_t)g->epoch;
   WGPURequestDeviceCallbackInfo dcb=WGPU_REQUEST_DEVICE_CALLBACK_INFO_INIT;
   dcb.mode=WGPUCallbackMode_AllowSpontaneous;
   dcb.callback=device; dcb.userdata1=&w;
@@ -187,17 +173,23 @@ Compute *bs_compute(void) {
     }
   }
 done:
-  if (is_lost(g) && g->device) { wgpuDeviceRelease(g->device); g->device=NULL; }
+  if (is_lost(g)) { g->device=NULL; g->queue=NULL; }
   if (w.adapter) wgpuAdapterRelease(w.adapter);
   if (!g->device && g->instance) { wgpuInstanceRelease(g->instance); g->instance=NULL; }
   return g;
 }
 #else
-static bool is_lost(Compute *) { return false; }
 static bool take_uncaptured(Compute *) { return false; }
 #endif
 static void checked(WGPUPopErrorScopeStatus status,WGPUErrorType type,WGPUStringView m,void *ctx,void *) {
   finish(ctx,status==WGPUPopErrorScopeStatus_Success && type==WGPUErrorType_NoError,m,"wgpu: ");
+}
+// Several wgpu-native calls report a dead device as a validation error.
+// Creating an encoder always names the loss, through device_lost.
+static bool failed(Compute *g) {
+  WGPUCommandEncoder enc=wgpuDeviceCreateCommandEncoder(g->device,NULL);
+  if (enc) wgpuCommandEncoderRelease(enc);
+  return false;
 }
 void bs_push(Compute *gpu) {
   if (!gpu || !gpu->device || is_lost(gpu)) return;
@@ -208,29 +200,35 @@ bool bs_pop(Compute *gpu) {
   if (!gpu || !gpu->device || is_lost(gpu)) return false;
   bool ok=true;
   for (int j=0;j<2;j++) {
-    Wait w={.gpu=gpu,.poll=!gpu->instance};
+    Wait w={.gpu=gpu};
     WGPUPopErrorScopeCallbackInfo cb=WGPU_POP_ERROR_SCOPE_CALLBACK_INFO_INIT;
     cb.mode=WGPUCallbackMode_AllowSpontaneous;
     cb.callback=checked; cb.userdata1=&w;
     wgpuDevicePopErrorScope(gpu->device,cb);
     if (!wait(&w)) ok=false;
   }
+  if (!ok) failed(gpu);
+  // A loss reported as one never reaches an error scope, and it outranks
+  // whatever driver error came with it.
   bool lost=is_lost(gpu);
-  bool uncap=take_uncaptured(gpu);
-  return ok && !lost && !uncap;
+  return !take_uncaptured(gpu) && ok && !lost;
+}
+static WGPUComputePipeline create_entry(Compute *gpu,WGPUShaderModule m,const char *entry) {
+  WGPUComputePipelineDescriptor pd=WGPU_COMPUTE_PIPELINE_DESCRIPTOR_INIT;
+  pd.compute.module=m;
+  if (entry) pd.compute.entryPoint=(WGPUStringView){entry,strlen(entry)};
+  bs_push(gpu);
+  WGPUComputePipeline pipe=wgpuDeviceCreateComputePipeline(gpu->device,&pd);
+  if (!bs_pop(gpu)) { if (pipe) wgpuComputePipelineRelease(pipe); return NULL; }
+  return pipe;
 }
 WGPUComputePipeline bs_pipeline(Compute *gpu,const WGPUShaderModuleDescriptor *md,const char *entry) {
   if (!gpu || !gpu->device || is_lost(gpu)) return NULL;
   bs_push(gpu);
   WGPUShaderModule m=wgpuDeviceCreateShaderModule(gpu->device,md);
   if (!bs_pop(gpu) || !m) { if (m) wgpuShaderModuleRelease(m); return NULL; }
-  WGPUComputePipelineDescriptor pd=WGPU_COMPUTE_PIPELINE_DESCRIPTOR_INIT;
-  pd.compute.module=m;
-  if (entry) pd.compute.entryPoint=(WGPUStringView){entry,strlen(entry)};
-  bs_push(gpu);
-  WGPUComputePipeline pipe=wgpuDeviceCreateComputePipeline(gpu->device,&pd);
+  WGPUComputePipeline pipe=create_entry(gpu,m,entry);
   wgpuShaderModuleRelease(m);
-  if (!bs_pop(gpu)) { if (pipe) wgpuComputePipelineRelease(pipe); return NULL; }
   return pipe;
 }
 WGPUComputePipeline bs_wgsl(Compute *gpu,const char *source,const char *entry) {
@@ -239,6 +237,22 @@ WGPUComputePipeline bs_wgsl(Compute *gpu,const char *source,const char *entry) {
   WGPUShaderModuleDescriptor md=WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
   md.nextInChain=&wgsl.chain;
   return bs_pipeline(gpu,&md,entry);
+}
+bool bs_wgsl_batch(Compute *gpu,const char *source,const char *const *entries,
+                   WGPUComputePipeline *out,unsigned count) {
+  if (!gpu || !gpu->device || is_lost(gpu)) return false;
+  WGPUShaderSourceWGSL wgsl=WGPU_SHADER_SOURCE_WGSL_INIT;
+  wgsl.code=(WGPUStringView){source,strlen(source)};
+  WGPUShaderModuleDescriptor md=WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
+  md.nextInChain=&wgsl.chain;
+  bs_push(gpu);
+  WGPUShaderModule m=wgpuDeviceCreateShaderModule(gpu->device,&md);
+  if (!bs_pop(gpu) || !m) { if (m) wgpuShaderModuleRelease(m); return false; }
+  bool ok=true;
+  for (unsigned i=0;ok && i<count;i++)
+    if (entries[i] && !out[i]) ok=(out[i]=create_entry(gpu,m,entries[i]))!=NULL;
+  wgpuShaderModuleRelease(m);
+  return ok;
 }
 void bs_release(Storage *b) {
   if (b->handle) wgpuBufferRelease(b->handle);
@@ -314,6 +328,33 @@ bool bs_dispatch_inputs(Compute *gpu,WGPUCommandEncoder enc,WGPUComputePipeline 
   wgpuBindGroupRelease(group);
   return pass!=NULL;
 }
+// BLOODSHOT_TRACE_FAULT=drop:N discards this thread's Nth submission but
+// reports success, as a driver does after a ring reset. lose:N destroys
+// the device after it. Both fire once, so a retry must recover.
+static bool faulted(const char *kind) {
+  static _Thread_local unsigned count;
+  const char *spec=getenv("BLOODSHOT_TRACE_FAULT");
+  if (!spec) return false;
+  size_t n=strlen(kind);
+  if (*kind=='d') count++;
+  return !strncmp(spec,kind,n) && strtoul(spec+n,NULL,10)==count;
+}
+// wgpu-native aborts when asked to submit an invalid command buffer or to
+// use a lost device. Find both out here, while they are still errors.
+static bool submit(Compute *g,WGPUCommandEncoder enc) {
+  bs_push(g);
+  WGPUCommandBuffer cb=wgpuCommandEncoderFinish(enc,NULL);
+  bool ok=bs_pop(g) && cb;
+  if (ok && !faulted("drop:")) wgpuQueueSubmit(g->queue,1,&cb);
+  if (cb) wgpuCommandBufferRelease(cb);
+  if (ok && faulted("lose:")) wgpuDeviceDestroy(g->device);
+  return ok;
+}
+bool bs_submit(Compute *g,WGPUCommandEncoder enc) {
+  if (!g || !enc || !submit(g,enc) || is_lost(g)) return false;
+  wgpuDevicePoll(g->device,true,NULL);
+  return !is_lost(g);
+}
 static void mapped(WGPUMapAsyncStatus status,WGPUStringView msg,void *ctx,void *) {
   finish(ctx,status==WGPUMapAsyncStatus_Success,msg,"wgpu readback failed: ");
 }
@@ -333,24 +374,15 @@ bool bs_read_rect(Compute *g,WGPUCommandEncoder enc,Storage from,Storage staging
       wgpuCommandEncoderCopyBufferToBuffer(enc,from.handle,(y_off+r)*row_bytes+x_off,
                                            staging.handle,(size_t)r*copy_bytes,copy_bytes);
   }
-  WGPUCommandBuffer cb=wgpuCommandEncoderFinish(enc,NULL);
-  if (!cb) {
-    if (!g->error[0]) strcpy(g->error,"wgpu readback failed: cannot finish command encoder");
-    return false;
-  }
-  wgpuQueueSubmit(g->queue,1,&cb);
-  wgpuCommandBufferRelease(cb);
-  Wait w={.gpu=g,.poll=true};
+  if (!submit(g,enc)) return false;
+  Wait w={.gpu=g};
   WGPUBufferMapCallbackInfo mc=WGPU_BUFFER_MAP_CALLBACK_INFO_INIT;
   // Loaned UI devices have no exposed instance; DevicePoll delivers
   // spontaneous callbacks without touching the offscreen compute device.
   mc.mode=g->instance ? WGPUCallbackMode_AllowProcessEvents : WGPUCallbackMode_AllowSpontaneous;
   mc.callback=mapped; mc.userdata1=&w;
   wgpuBufferMapAsync(staging.handle,WGPUMapMode_Read,0,total,mc);
-  if (!wait(&w)) {
-    if (w.ok) wgpuBufferUnmap(staging.handle);
-    return false;
-  }
+  if (!wait(&w)) return failed(g);
   const uint8_t *p=wgpuBufferGetConstMappedRange(staging.handle,0,total);
   if (p) {
     uint8_t *dst=result;

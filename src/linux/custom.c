@@ -54,6 +54,45 @@ static bool retain(Spec *p,Spec s) {
       (s.n && !p->input) || (s.k && !p->look)) return stamp_error("cannot retain stamp program");
   return true;
 }
+static void drop_kernels(Program *p,int n) {
+  for (int j=0;j<n;j++) {
+    if (p->kernels[j].pipe) wgpuComputePipelineRelease(p->kernels[j].pipe);
+    p->kernels[j]=(Kernel){0};
+  }
+}
+static bool build(Compute *g,Program *p) {
+  const Spec *s=&p->spec;
+  bool ok=stamp_compile(g,p) && stamp_record(g,p);
+  if (ok && s->k && !bs_upload(g,&p->look,s->look,s->k*4)) ok=stamp_error(g->error);
+  drop_kernels(p,ok ? Scatter : Stages);
+  return ok;
+}
+// Nothing on a lost device is usable on its successor. Callers keep their
+// handles, so rebuild each stamp in its slot from the retained source.
+static bool refresh(Compute *g) {
+  static _Thread_local uint64_t epoch;
+  if (!g->device) return stamp_error(g->error);
+  if (epoch==g->epoch) return true;
+  unsigned n=0;
+  for (;n<MaxPrograms && slots[n].program.spec.name;n++) {
+    Program *p=&slots[n].program;
+    if (p->tape) for (unsigned j=n+1;j<MaxPrograms;j++)
+      if (slots[j].program.tape==p->tape) slots[j].program.tape=NULL;
+    stamp_forget(p->tape);
+    p->tape=NULL;
+    bs_release(&p->look);
+    drop_kernels(p,Stages);
+  }
+  for (unsigned i=0;i<n;i++) {
+    Program *p=&slots[i].program;
+    for (unsigned j=0;j<i;j++)
+      if (same(&slots[j].program.spec,&p->spec) && !memcmp(&slots[j].map,&slots[i].map,sizeof(Revision)))
+        p->tape=slots[j].program.tape;
+    if (!build(g,p)) return false;
+  }
+  epoch=g->epoch;
+  return true;
+}
 static uint64_t register_view(Spec s) {
   if (!valid(s.src,s.ns,512*1024) || !valid(s.name,s.nn,128))
     return stamp_error("custom shader: invalid entry or source (512 KiB limit)");
@@ -69,6 +108,8 @@ static uint64_t register_view(Spec s) {
     rev=(Revision){st.st_dev,st.st_ino,st.st_size,st.st_mtim,st.st_ctim};
 #endif
   }
+  Compute *g=bs_compute();
+  if (!refresh(g)) return 0;
   Recording *tape=NULL;
   unsigned i=0;
   while (i<MaxPrograms && slots[i].program.spec.name) {
@@ -83,22 +124,16 @@ static uint64_t register_view(Spec s) {
   }
   if (i==MaxPrograms) return stamp_error("custom shader limit (64 per thread)");
   Program p={.tape=tape};
-  Compute *g=bs_compute();
-  if (!g->device) return stamp_error(g->error);
   static _Thread_local size_t retained;
   size_t bytes=s.ns+s.nn+s.nm+s.np+4*s.n+8*s.k;
   const size_t limit=512ull<<20;
   if (retained+bytes>limit) return stamp_error("stamp registration exceeds 512 MiB cache");
-  bool ok=retain(&p.spec,s) && stamp_compile(g,&p) && stamp_record(g,&p);
+  bool ok=retain(&p.spec,s) && build(g,&p);
   if (ok && p.tape && !tape) bytes+=p.tape->atlas.size+p.tape->data.size+p.tape->index.size;
   if (ok && retained+bytes>limit) ok=stamp_error("recording exceeds 512 MiB stamp cache");
-  if (ok && s.k && !bs_upload(g,&p.look,s.look,s.k*4)) ok=stamp_error(g->error);
-  for (int j=0;j<(ok ? Scatter : Stages);j++) {
-    if (p.kernels[j].pipe) wgpuComputePipelineRelease(p.kernels[j].pipe);
-    p.kernels[j]=(Kernel){0};
-  }
   if (!ok) {
     if (!tape) stamp_forget(p.tape);
+    drop_kernels(&p,Stages);
     bs_release(&p.look);
     free((void *)p.spec.name);
     free((void *)p.spec.src);
@@ -230,6 +265,14 @@ static bool expose(Compute *g,Batch *b,Program *p,void *data,const float *plate,
 }
 static bool dispatch(void *data,bool linear,const float *plate,Uniform u,uint64_t handle) {
   static _Thread_local Batch batch;
+  static _Thread_local uint64_t epoch;
+  Compute *g=bs_compute();
+  if (!refresh(g)) return false;
+  if (epoch!=g->epoch) {
+    Storage *old=&batch.pixels;
+    for (unsigned j=0;j<sizeof batch/sizeof *old;j++) bs_release(old+j);
+    epoch=g->epoch;
+  }
   if (!handle || handle>MaxPrograms || !slots[handle-1].program.kernels[View].pipe || !data ||
       !u.w || !u.h || u.w>8192 || u.h>8192 || u.w*u.h>33554432 || !(u.scale>0) || !isfinite(u.scale))
     return stamp_error("invalid stamp handle, scale or dimensions");
@@ -245,7 +288,7 @@ static bool dispatch(void *data,bool linear,const float *plate,Uniform u,uint64_
   u.rw=right-u.x;
   u.rh=bottom-u.y;
   u.stride=u.w;
-  return expose(bs_compute(),&batch,p,data,plate,u);
+  return expose(g,&batch,p,data,plate,u);
 }
 uint64_t bloodshot_shader_dispatch_custom(uint8_t *data,uint64_t n,uint32_t w,uint32_t h,
                                              float scale,uint64_t handle,float x,float y,float rw,float rh,

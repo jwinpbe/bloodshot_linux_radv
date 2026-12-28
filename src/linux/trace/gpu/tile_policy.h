@@ -189,3 +189,16 @@ static inline void pt_format_incomplete_tile(char *buf,size_t cap,unsigned tile_
            "set BLOODSHOT_TRACE=cpu to use the CPU tracer)",
            tile_y,px,py,samples,expected_max);
 }
+
+// A dropped submission can leave a plausible sample count behind. Report the
+// completion stamp instead: `done` is the sample the pixel stopped at.
+static inline void pt_format_stale_tile(char *buf,size_t cap,unsigned tile_y,
+                                        unsigned width,size_t index,
+                                        uint32_t done,unsigned expected) {
+  unsigned px=width ? (unsigned)(index%width) : 0u;
+  unsigned py=width ? tile_y+(unsigned)(index/width) : tile_y;
+  snprintf(buf,cap,
+           "incomplete wgpu path tile (tile y=%u, pixel (%u,%u), stale completion stamp %d of %u; "
+           "set BLOODSHOT_TRACE=cpu to use the CPU tracer)",
+           tile_y,px,py,(int)done,expected);
+}

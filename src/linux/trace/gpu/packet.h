@@ -20,7 +20,7 @@ typedef struct TraceBuffers {
   Volume volume;
   Storage batch,objects,result,read,aux;
   Table nodes,indices,vertices,atlas;
-  uint64_t bank_version,maps_version;
+  uint64_t epoch,bank_version,maps_version;
   int sky;
   uint32_t *roots;
   size_t node_count,index_count,pose_word;
@@ -34,8 +34,9 @@ typedef struct {
   bool paged;
 } Layout;
 
-// film.wgsl.inc. Chunks use aligned uniform offsets, not queue writes to
-// one address between commands in a single submission.
+// film.wgsl.inc. Every dispatch is its own submission, so all of them
+// can use one uniform slot. generation names a strip and baked a probe
+// bake; both are non-zero, exact in binary32 and new for every use.
 typedef struct {
   float camera[CameraWords];
   uint32_t width,height,top,lights,origin,rows,first,end,sky,align,sw,sh,mode;
@@ -46,8 +47,10 @@ typedef struct {
   float map_pitch;
   uint32_t pilots,mists;
   float contact_range,contact_loss;
-  float fog_sun_inscatter,fog_anisotropy,fog_pad;
+  float fog_sun_inscatter,fog_anisotropy;
+  uint32_t generation;
   V4 fog0,fog1;
+  uint32_t baked,pad[3];
 } Batch;
 typedef struct {
   Material m;
@@ -59,15 +62,17 @@ typedef struct {
   uint32_t id,samples;
   float second,third;
   V4 worst,next;
+  uint32_t stamp,done,pad[2];
 } Pixel;
-static_assert(sizeof(Batch)==512 && offsetof(Batch,sw)==360 && offsetof(Batch,backdrop)==376 && offsetof(Batch,domain)==432 && offsetof(Batch,fog0)==480);
-static_assert(sizeof(DrawPacket)==4*DrawWords+64 && sizeof(DrawPacket)==480 && sizeof(Pixel)==96);
+static_assert(sizeof(Batch)==528 && offsetof(Batch,sw)==360 && offsetof(Batch,backdrop)==376 && offsetof(Batch,domain)==432 && offsetof(Batch,generation)==476 && offsetof(Batch,fog0)==480 && offsetof(Batch,baked)==512);
+static_assert(sizeof(DrawPacket)==4*DrawWords+64 && sizeof(DrawPacket)==480 && sizeof(Pixel)==112 && offsetof(Pixel,stamp)==96);
 #pragma GCC visibility push(hidden)
 bool pt_reserve(Compute *g,Table *table,bool paged,size_t bytes);
 void pt_write(Compute *g,Table *table,size_t offset,const void *data,size_t bytes);
 size_t pt_clusters(const World *w,Batch *batch);
 const char *pt_volume(Compute *g,TraceBuffers *b,const World *w,Batch *packet,Extras *extra);
 size_t pt_tile(const Exposure *e,Batch *batch);
-const char *pt_layout(const Exposure *e,Layout *plan);
+const char *pt_layout(const Exposure *e,unsigned pixels,Layout *plan);
+void pt_drop(TraceBuffers *b);
 const char *pt_pack(Compute *gpu,TraceBuffers *b,const World *w,const Layout *plan,Batch *batch);
 #pragma GCC visibility pop

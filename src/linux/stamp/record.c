@@ -7,6 +7,7 @@ static const char mip_shader[]={
 #embed "mips.wgsl.inc"
 ,0};
 static _Thread_local WGPUComputePipeline mip;
+static _Thread_local uint64_t mip_epoch;
 static unsigned half_dim(unsigned n) { return n>1 ? n/2 : 1; }
 static Plane plane(unsigned w,unsigned h,size_t *offset,unsigned layers,unsigned words,bool mips) {
   Plane p={w,h,*offset,layers<<8};
@@ -19,15 +20,9 @@ static Plane plane(unsigned w,unsigned h,size_t *offset,unsigned layers,unsigned
   return p;
 }
 static bool complete(Compute *g,WGPUCommandEncoder enc,bool ok) {
-  if (enc) {
-    WGPUCommandBuffer cb=wgpuCommandEncoderFinish(enc,NULL);
-    if (!cb) ok=false;
-    if (cb && ok) wgpuQueueSubmit(g->queue,1,&cb);
-    if (cb) wgpuCommandBufferRelease(cb);
-    wgpuCommandEncoderRelease(enc);
-  }
+  ok=ok && enc && bs_submit(g,enc);
+  if (enc) wgpuCommandEncoderRelease(enc);
   if (!bs_pop(g) || !ok) return stamp_error(g->error);
-  wgpuDevicePoll(g->device,true,NULL);
   return true;
 }
 static bool pyramid(Compute *g,Storage *args,const Recording *r,Plane src) {
@@ -39,6 +34,8 @@ static bool pyramid(Compute *g,Storage *args,const Recording *r,Plane src) {
   if (count==1) return true;
   if (!count || count-1>sizeof tasks/sizeof *tasks) return stamp_error("field: invalid mip pyramid depth");
   unsigned levels=count-1;
+  if (mip && mip_epoch!=g->epoch) { wgpuComputePipelineRelease(mip); mip=NULL; }
+  mip_epoch=g->epoch;
   if (!mip) mip=bs_wgsl(g,mip_shader,"mip");
   if (!mip) return stamp_error(g->error);
   for (unsigned i=0;i<levels;i++) {
