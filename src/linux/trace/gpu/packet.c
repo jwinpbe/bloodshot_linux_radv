@@ -9,6 +9,7 @@ typedef struct {
   Node *nodes;
   uint32_t *words;
   size_t base,offset,nn,nw;
+  size_t record,stride;
 } Stream;
 static void emit(Stream *s,const Tree *tree,unsigned i,const Bank *bank,const Span *span) {
   Node n=tree->nodes[i],*dst=s->nodes+s->nn++;
@@ -23,7 +24,7 @@ static void emit(Stream *s,const Tree *tree,unsigned i,const Bank *bank,const Sp
         for (int j=0;j<3;j++)
           s->words[s->nw++]=span->start+ix[j];
       }
-      s->words[s->nw++]=id;
+      s->words[s->nw++]=span ? id : s->record+id*s->stride;
     }
     dst->count=UINT32_MAX;
   } else {
@@ -59,15 +60,19 @@ static bool mat_ext_active(const BsMatExt *ext) {
 const char *pt_layout(const Exposure *e,unsigned pixels,Layout *p) {
   const World *w=e->world;
   const Bank *bank=w->bank;
-  if (w->spheres) return "Scene3D SphereCloud3D is unsupported on wgpu";
+  if (w->spheres) {
+    const char *why=NULL;
+    if (!pt_spheres_wgpu_ok(w->spheres,&why)) return why;
+  }
   if (w->mediums) return "Scene3D Medium3D is unsupported on wgpu";
   if (w->alpha) return "Scene3D alpha_map is unsupported on wgpu";
   if (w->holdout) return "Scene3D holdout is unsupported on wgpu";
   if (e->groups) return "Scene3D light-group AOVs are unsupported on wgpu";
-  for (unsigned j=0;j<w->count;j++)
+  const size_t total=(size_t)w->count+w->sphere_clouds;
+  for (size_t j=0;j<total;j++)
     if (mat_ext_active(w->objects[j].ext)) return "Scene3D MatExt is unsupported on wgpu";
   if (e->width>65535*8) return "Scene3D width exceeds wgpu dispatch limit";
-  if (w->count*sizeof(DrawPacket)>BS_STORAGE_LIMIT) return "Scene3D draws exceed a 128 MiB wgpu binding";
+  if (total*sizeof(DrawPacket)>BS_STORAGE_LIMIT) return "Scene3D draws exceed a 128 MiB wgpu binding";
   *p=(Layout){.vertices=bank->packed_nv/8};
   // Align the final BLAS as well as the end of the bank. If a pose
   // replaces it, its first leaf never shares a texel with the prefix.
@@ -85,6 +90,13 @@ const char *pt_layout(const Exposure *e,unsigned pixels,Layout *p) {
   }
   p->nodes+=w->tree.used;
   p->words=aligned(p->words+w->count+(w->tree.used+1ull)/2);
+  if (w->spheres) {
+    size_t sn=0,sw=0,sv=0;
+    pt_spheres_gpu_layout(w->spheres,&sn,&sw,&sv);
+    p->nodes+=sn;
+    p->words+=aligned(sw);
+    p->vertices+=sv;
+  }
   const Maps *m=w->maps;
   p->sky=2*m->used;
   for (unsigned j=0;j<2*m->used;j++) {
@@ -131,10 +143,12 @@ static const char *hierarchy(Compute *g,TraceBuffers *b,const World *w,const Lay
   // indices and mesh ranges) with new pose, or full replacement. The
   // prefix stamp is the version at its last change. The device may have
   // missed host versions due to validation failures or CPU exposures.
-  bool replace=b->bank_version<bank->prefix || p->paged!=(b->nodes.view!=NULL) ||
+  uint64_t sp_ver=pt_spheres_version(w->spheres);
+  bool replace=b->bank_version<bank->prefix || b->spheres_version!=sp_ver ||
+               p->paged!=(b->nodes.view!=NULL) ||
                nodes>b->nodes.capacity || words>b->indices.capacity || vertices>b->vertices.capacity;
   size_t first=replace ? 0 : b->bank_version==bank->version ? meshes : meshes-1;
-  Stream s={0};
+  Stream s={.stride=1};
   if (replace) {
     b->bank_version=0;
     uint32_t *roots=realloc(b->roots,meshes*4);
@@ -196,11 +210,31 @@ static const char *hierarchy(Compute *g,TraceBuffers *b,const World *w,const Lay
   }
   batch->top=s.base+s.nn;
   emit(&s,&w->tree,0,bank,NULL);
+  if (w->spheres) {
+    size_t sv=pt_spheres_vertex_count(w->spheres);
+    float *verts=malloc(sv*32);
+    if (!verts) {
+      free(s.nodes);
+      free(s.words);
+      return "cannot pack Scene3D spheres";
+    }
+    pt_spheres_pack_vertices(w->spheres,verts);
+    pt_write(g,&b->vertices,next*32,verts,sv*32);
+    free(verts);
+    s.nw=aligned(s.nw);
+    s.record=next;
+    s.stride=pt_spheres_stride(w->spheres);
+    batch->spheres=s.base+s.nn;
+    emit(&s,pt_spheres_tree(w->spheres),0,bank,NULL);
+  } else {
+    batch->spheres=UINT32_MAX;
+  }
   pt_write(g,&b->nodes,s.base*sizeof(Node),s.nodes,s.nn*sizeof(Node));
   free(s.nodes);
   pt_write(g,&b->indices,s.offset*4,s.words,aligned(s.nw)*4);
   free(s.words);
   b->bank_version=bank->version;
+  b->spheres_version=sp_ver;
   return NULL;
 }
 static const char *atlas(Compute *g,TraceBuffers *b,const World *w,const Layout *plan) {
@@ -300,7 +334,8 @@ const char *pt_pack(Compute *gpu,TraceBuffers *b,const World *w,const Layout *pl
   batch->sky=plan->sky; batch->env_p=w->env_p;
   batch->sw=w->dome ? w->dome->width : 1;
   batch->sh=w->dome ? w->dome->height : 1;
-  size_t bytes=w->count*sizeof(DrawPacket);
+  const size_t total=(size_t)w->count+w->sphere_clouds;
+  size_t bytes=total*sizeof(DrawPacket);
   DrawPacket *packet=malloc(bytes);
   if (!packet) return "cannot stage Scene3D draw packets";
   err=hierarchy(gpu,b,w,plan,packet,batch);
@@ -308,7 +343,7 @@ const char *pt_pack(Compute *gpu,TraceBuffers *b,const World *w,const Layout *pl
   const float *c=w->c;
   bool clear_shadow=w->glass && c[BS_CAM_DENOISE_PASSES]>0 && c[BS_CAM_HISTORY_COUNT]==0 &&
                     c[BS_CAM_FIREFLY_LIMIT]>0 && c[BS_CAM_PHOTONS]==0 && c[BS_CAM_BOUNCES]>=4;
-  for (unsigned j=0;j<w->count;j++) {
+  for (size_t j=0;j<total;j++) {
     const Object *o=w->objects+j;
     DrawPacket *p=packet+j;
     p->m=o->m;
@@ -327,9 +362,15 @@ const char *pt_pack(Compute *gpu,TraceBuffers *b,const World *w,const Layout *pl
                       (clear_shadow && o->m.medium.w>1.f && o->m.optic.z==0.f);
     if (trans_shadow) mask|=1u<<24u;
     p->mask=mask;
-    uint32_t count=o->canopy ? o->canopy->span.count : w->bank->meshes[o->mesh].span.count;
-    p->span=count;
-    p->light=j<w->light_count || j>=w->count-w->mists ? w->lights[j] : 0;
+    if (j<w->count) {
+      uint32_t count=o->canopy ? o->canopy->span.count : w->bank->meshes[o->mesh].span.count;
+      p->span=count;
+      p->light=j<w->light_count || j>=w->count-w->mists ? w->lights[j] : 0;
+    } else {
+      p->mesh=0;
+      p->span=0;
+      p->light=0;
+    }
   }
   bool ok=bs_upload(gpu,&b->objects,packet,bytes);
   free(packet);

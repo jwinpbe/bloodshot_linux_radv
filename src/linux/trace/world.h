@@ -229,6 +229,12 @@ const char *pt_spheres_stage(const float *spheres,uint64_t ns,const uint32_t *ex
                              const uint32_t *spans,uint64_t nsp,const float *materials,uint64_t nm);
 uint32_t pt_spheres_cloud_count(const struct PtSpheres *sp);
 uint64_t pt_spheres_version(const struct PtSpheres *sp);
+bool pt_spheres_wgpu_ok(const struct PtSpheres *sp,const char **reason);
+const Tree *pt_spheres_tree(const struct PtSpheres *sp);
+size_t pt_spheres_stride(const struct PtSpheres *sp);
+size_t pt_spheres_vertex_count(const struct PtSpheres *sp);
+void pt_spheres_gpu_layout(const struct PtSpheres *sp,size_t *nodes,size_t *words,size_t *vertices);
+void pt_spheres_pack_vertices(const struct PtSpheres *sp,float *out);
 void pt_spheres_attach(World *w,const Scene *s,bool *sweep);
 void pt_spheres_hit(const struct PtSpheres *sp,uint32_t obj_base,Ray r,float time,
                     uint32_t mask,float start,Hit *h,bool any);

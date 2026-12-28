@@ -35,7 +35,7 @@ fn visibilityFrom(r:Ray,dist:f32,time:f32,first:f32,skip:u32)->vec3f {
     let clearShadow=hasGlass && cam.quality.z>0. && cam.history.y==0. && cam.limits.x>0. && cam.reuse.z==0. && cam.quality.y>=4.;
     if(!hasPane && !hasTransShadow && !clearShadow) {return vec3f(1);}
     var start=first;var trans=vec3f(1);
-    var solidInst=none;var solidEntry=0.;var transHits=0u;
+    var solidInst=none;var solidSphere=0u;var solidEntry=0.;var transHits=0u;
     let mask=nearestShadow|transShadowBit|(skip<<16u);
     for(var k=0u;k<32u;k++) {
         let h=traverse(r,time,mask,start,end);
@@ -63,16 +63,20 @@ fn visibilityFrom(r:Ray,dist:f32,time:f32,first:f32,skip:u32)->vec3f {
                 let omR=vec3f(1.)-R;
                 trans*=((omR*omR)*T/max(vec3f(1.)-(R*R)*(T*T),vec3f(1.e-6)))*m.lamp.w;
             } else {
-                let fn_=face(h,time).normal;
+                let fn_=shadingNormal(h,r,time);
+                // Every droplet of a cloud shares one object. Pair the walls of each alone.
+                let sphere=select(0u,h.index,isSphere(h.id));
                 let omc=1.-saturate(abs(dot(fn_,r.d)));
                 let F=min(f0+(1.-f0)*sq(sq(omc))*omc,.92);
                 trans*=1.-F;
                 if(dot(fn_,r.d)<=0.) {
                     solidInst=h.id;
+                    solidSphere=sphere;
                     solidEntry=h.t;
                 } else {
-                    let seg=select(max(0.,h.t-start),max(0.,h.t-solidEntry),solidInst==h.id);
-                    if(solidInst==h.id) {solidInst=none;}
+                    let paired=solidInst==h.id && solidSphere==sphere;
+                    let seg=select(max(0.,h.t-start),max(0.,h.t-solidEntry),paired);
+                    if(paired) {solidInst=none;}
                     trans*=m.lamp.w;
                     if(peak(m.medium.xyz)>0.) {trans*=exp(-m.medium.xyz*seg);}
                     else {trans*=m.base.xyz;}
@@ -90,7 +94,7 @@ fn visibilityFrom(r:Ray,dist:f32,time:f32,first:f32,skip:u32)->vec3f {
                 trans*=((omR*omR)*T/max(vec3f(1.)-(R*R)*(T*T),vec3f(1.e-6)))*m.lamp.w;
             } else {
                 trans*=1.-f0;
-                if(!(dot(face(h,time).normal,r.d)<=0.)) {
+                if(!(dot(shadingNormal(h,r,time),r.d)<=0.)) {
                     if(peak(m.medium.xyz)>0.) {trans*=exp(-m.medium.xyz*max(0.,h.t-start));}
                     else {trans*=m.base.xyz;}
                 }

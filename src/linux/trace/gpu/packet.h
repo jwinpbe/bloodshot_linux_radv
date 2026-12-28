@@ -20,7 +20,7 @@ typedef struct TraceBuffers {
   Volume volume;
   Storage batch,objects,result,read,aux;
   Table nodes,indices,vertices,atlas;
-  uint64_t epoch,bank_version,maps_version;
+  uint64_t epoch,bank_version,maps_version,spheres_version;
   int sky;
   uint32_t *roots;
   size_t node_count,index_count,pose_word;
@@ -39,7 +39,7 @@ typedef struct {
 // bake; both are non-zero, exact in binary32 and new for every use.
 typedef struct {
   float camera[CameraWords];
-  uint32_t width,height,top,lights,origin,rows,first,end,sky,align,sw,sh,mode;
+  uint32_t width,height,top,lights,origin,rows,first,end,sky,spheres,sw,sh,mode;
   float env_p;
   uint32_t backdrop,di_base,di_origin,di_rows,di_fields,cells,iteration,panes;
   uint32_t stellar,draws,orbit,count,coal,clusters;

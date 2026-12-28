@@ -1,6 +1,6 @@
 /// Hermetic Linux regression tests for:
 /// - `BLOODSHOT_TRACE=auto` (and unset) falling back to the CPU tracer before
-///   adapter selection when `Scene3D` uses active `MatExt`, `SphereCloud3D`, or
+///   adapter selection when `Scene3D` uses active `MatExt`, mapped or rotated spheres, or
 ///   active `Medium3D`, while explicit `BLOODSHOT_TRACE=wgpu` fails loudly.
 /// - `bloodshot_canvas_{mat_ext,spheres,mediums}` writing and clearing canvas
 ///   error text via `bloodshot_canvas_last_error`.
@@ -29,6 +29,23 @@ priv fn fallback_trace_kind(kind: str) needs { Host } fails { Error } {
         let cloud = SphereCloud3D {}
         cloud.push(v3(0.0, 0.0, 0.0), 0.5)
         s.sphere_cloud(cloud, Transform3D {}, Material3D { albedo: v3(0.8, 0.2, 0.2), roughness: 0.6 })
+        let _ = trace_size(g, s, 4u32, 4u32)?
+        return
+    }
+    if kind == "spheres_rot" {
+        s.instance(panel, Transform3D.at(v3(0.0, 0.0, -2.0)), Material3D { albedo: v3(0.5, 0.5, 0.5), roughness: 0.8 })
+        let cloud = SphereCloud3D {}
+        cloud.push(v3(0.0, 0.0, 0.0), 0.5)
+        s.sphere_cloud(cloud.with_rotations([0.0, 1.0, 0.0, 0.0]), Transform3D {}, Material3D { albedo: v3(0.8, 0.2, 0.2), roughness: 0.6 })
+        let _ = trace_size(g, s, 4u32, 4u32)?
+        return
+    }
+    if kind == "spheres_map" {
+        let map = linux_spheres_eye_chart(mut g)?
+        s.instance(panel, Transform3D.at(v3(0.0, 0.0, -2.0)), Material3D { albedo: v3(0.5, 0.5, 0.5), roughness: 0.8 })
+        let cloud = SphereCloud3D {}
+        cloud.push(v3(0.0, 0.0, 0.0), 0.5)
+        s.sphere_cloud(cloud, Transform3D {}, Material3D { albedo: v3(1.0, 1.0, 1.0), albedo_map: map, roughness: 0.6 })
         let _ = trace_size(g, s, 4u32, 4u32)?
         return
     }
@@ -80,7 +97,7 @@ priv fn fallback_spawn(exe: str, role: str, mode: str) -> str
     out.stderr
 }
 
-test "bloodshot.gpu: BLOODSHOT_TRACE=auto skips wgpu for MatExt, SphereCloud3D, and active Medium3D" {
+test "bloodshot.gpu: BLOODSHOT_TRACE=auto uses CPU for MatExt, mapped or rotated spheres, and active Medium3D" {
     if std.os.target_os() != 0u8 { return }
     provide { Host, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemStdio } {
         let role = std.sys.Env.var("BLOODSHOT_WGPU_FB_ROLE") ?? ""
@@ -116,14 +133,22 @@ test "bloodshot.gpu: BLOODSHOT_TRACE=auto skips wgpu for MatExt, SphereCloud3D, 
         assert inactive_err.contains("trace: CPU (no hardware GPU adapter")
         assert !inactive_err.contains("unsupported on wgpu")
 
-        // Active MatExt, SphereCloud3D, and Medium3D fall back to CPU under auto and unset.
+        // Active MatExt, mapped or rotated spheres, and Medium3D fall back to CPU under auto and unset.
         let me_auto = fallback_spawn(exe, "mat_ext", "auto")?
         assert me_auto.contains("trace: CPU (Scene3D MatExt is unsupported on wgpu)")
         let me_unset = fallback_spawn(exe, "mat_ext", "")?
         assert me_unset.contains("trace: CPU (Scene3D MatExt is unsupported on wgpu)")
 
-        let sp_auto = fallback_spawn(exe, "spheres", "auto")?
-        assert sp_auto.contains("trace: CPU (Scene3D SphereCloud3D is unsupported on wgpu)")
+        // Plain SphereCloud3D proceeds past pt_layout to adapter lookup (supported on wgpu).
+        let sp_plain = fallback_spawn(exe, "spheres", "auto")?
+        assert sp_plain.contains("trace: CPU (no hardware GPU adapter") || sp_plain.contains("trace: CPU (software adapter")
+        assert !sp_plain.contains("unsupported on wgpu")
+
+        let sp_rot_auto = fallback_spawn(exe, "spheres_rot", "auto")?
+        assert sp_rot_auto.contains("trace: CPU (Scene3D SphereCloud3D rotations are unsupported on wgpu)")
+
+        let sp_map_auto = fallback_spawn(exe, "spheres_map", "auto")?
+        assert sp_map_auto.contains("trace: CPU (Scene3D SphereCloud3D texture maps are unsupported on wgpu)")
 
         let med_auto = fallback_spawn(exe, "medium", "auto")?
         assert med_auto.contains("trace: CPU (Scene3D Medium3D is unsupported on wgpu)")
@@ -131,8 +156,10 @@ test "bloodshot.gpu: BLOODSHOT_TRACE=auto skips wgpu for MatExt, SphereCloud3D, 
         // Explicit BLOODSHOT_TRACE=wgpu fails loudly with the exact reason.
         let me_wgpu = fallback_spawn(exe, "err:mat_ext", "wgpu")?
         assert me_wgpu.contains("trace: failed (Scene3D MatExt is unsupported on wgpu)")
-        let sp_wgpu = fallback_spawn(exe, "err:spheres", "wgpu")?
-        assert sp_wgpu.contains("trace: failed (Scene3D SphereCloud3D is unsupported on wgpu)")
+        let sp_wgpu = fallback_spawn(exe, "err:spheres_rot", "wgpu")?
+        assert sp_wgpu.contains("trace: failed (Scene3D SphereCloud3D rotations are unsupported on wgpu)")
+        let sp_map_wgpu = fallback_spawn(exe, "err:spheres_map", "wgpu")?
+        assert sp_map_wgpu.contains("trace: failed (Scene3D SphereCloud3D texture maps are unsupported on wgpu)")
         let med_wgpu = fallback_spawn(exe, "err:medium", "wgpu")?
         assert med_wgpu.contains("trace: failed (Scene3D Medium3D is unsupported on wgpu)")
     }

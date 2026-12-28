@@ -445,6 +445,71 @@ uint64_t pt_spheres_version(const PtSpheres *sp) {
   return sp ? sp->version : 0ull;
 }
 
+bool pt_spheres_wgpu_ok(const PtSpheres *sp, const char **reason) {
+  if (!sp) return true;
+  if (sp->has_rot) {
+    if (reason) *reason = "Scene3D SphereCloud3D rotations are unsupported on wgpu";
+    return false;
+  }
+  for (uint32_t c = 0; c < sp->cloud_count; ++c) {
+    if (sp_mat_has_any_map(&sp->mats[c])) {
+      if (reason) *reason = "Scene3D SphereCloud3D texture maps are unsupported on wgpu";
+      return false;
+    }
+  }
+  return true;
+}
+
+const Tree *pt_spheres_tree(const PtSpheres *sp) {
+  return sp ? &sp->tree : NULL;
+}
+
+size_t pt_spheres_stride(const PtSpheres *sp) {
+  return sp && sp->has_ext ? 2u : 1u;
+}
+
+size_t pt_spheres_vertex_count(const PtSpheres *sp) {
+  return sp ? (size_t)sp->total * pt_spheres_stride(sp) : 0u;
+}
+
+void pt_spheres_gpu_layout(const PtSpheres *sp, size_t *nodes, size_t *words, size_t *vertices) {
+  if (!sp) { *nodes = *words = *vertices = 0u; return; }
+  *nodes = sp->tree.used;
+  *words = ((size_t)sp->tree.used + 1ull) / 2u + (size_t)sp->total;
+  *vertices = pt_spheres_vertex_count(sp);
+}
+
+void pt_spheres_pack_vertices(const PtSpheres *sp, float *out) {
+  if (!sp || !out) return;
+  for (uint32_t c = 0; c < sp->cloud_count; ++c) {
+    const PtSphereCloud cl = sp->clouds[c];
+    for (uint32_t i = 0; i < cl.count; ++i) {
+      const uint32_t prim = cl.first + i;
+      const V4 pr = sp->pos_r[prim];
+      if (!sp->has_ext) {
+        float *dst = out + (size_t)prim * 8u;
+        dst[0] = pr.x; dst[1] = pr.y; dst[2] = pr.z; dst[3] = pr.w;
+        dst[4] = 0.f;  dst[5] = 0.f;  dst[6] = 0.f;  dst[7] = -1.f - (float)c;
+      } else {
+        const V4 e0 = sp->ext0[prim];
+        const V4 e1 = sp->ext1[prim];
+        const uint32_t bits = sp->tint[prim];
+        float tr = 1.f, tg = 1.f, tb = 1.f;
+        if (bits != 0xFFFFFFFFu) {
+          tr = (float)(bits & 0xFFu) * (1.f / 255.f);
+          tg = (float)((bits >> 8u) & 0xFFu) * (1.f / 255.f);
+          tb = (float)((bits >> 16u) & 0xFFu) * (1.f / 255.f);
+        }
+        float *dst = out + (size_t)prim * 16u;
+        dst[0] = pr.x;  dst[1] = pr.y;  dst[2] = pr.z;  dst[3] = pr.w;
+        dst[4] = e0.x;  dst[5] = e0.y;  dst[6] = e0.z;  dst[7] = e0.w;
+        dst[8] = e1.x;  dst[9] = e1.y;  dst[10] = e1.z; dst[11] = 0.f;
+        dst[12] = tr;   dst[13] = tg;   dst[14] = tb;   dst[15] = (float)c;
+      }
+    }
+  }
+}
+
 void pt_spheres_attach(World *w, const Scene *s, bool *sweep) {
   const PtSpheres *sp = s->spheres;
   if (!sp || !sp->cloud_count) return;

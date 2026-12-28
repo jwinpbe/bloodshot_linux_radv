@@ -1,0 +1,121 @@
+/// Independent Linux/wgpu hardware-capable SphereCloud3D QA: snow lighting/shadow/motion-blur
+/// and sphere-cloud cache removal/re-addition. Never forces CPU so CI can run under wgpu.
+namespace bloodshot
+
+priv const SNOW_W: u32 = 192u32
+priv const SNOW_H: u32 = 128u32
+
+priv fn sp_trace_size(g: Geometry3D, s: Scene3D, w: u32, h: u32) -> Vec<f32> needs { Host } fails { Error } {
+    let n = w.to_u64() * h.to_u64() * 4
+    let pixels = std.buf.filled<f32>(n, 0.0)
+    let rgba = std.buf.slice_mut<f32>(mut pixels, 0, n)
+    if Host.pathtrace_linear_spheres(
+        g.vertices, g.indices, g.spans, g.maps, s.params,
+        s.spheres.data, s.spheres.ext, s.spheres.spans, s.spheres.materials,
+        w, h, mut rgba,
+    ) == 0 {
+        fail err(ErrorKind.Host, host_err_text(HostErrorChannel.Canvas, "Scene3D sphere probe failed"))
+    }
+    rgba.to_vec()
+}
+
+/// A drift of packed flakes under a snowball, with loose flakes falling past a dark sky.
+priv fn sp_snow(fall: f32) -> Vec<f32> needs { Host } fails { Error } {
+    let g = Geometry3D {}
+    let panel = g.add(Mesh3D.panel())
+    let s = Scene3D {}
+    s.begin(
+        Camera3D { eye: v3(0.0, 1.0, 5.0), target: v3(0.0, 0.45, 0.0), focus_distance: 5.0, fov_y_deg: 32.0 },
+        Trace3D { sample_key: .Some(23u64), spp: 64u32, bounces: 3u32, denoise_passes: 0u32, firefly_limit: 0.0 },
+    )
+    s.directional(panel, v3(-0.8, -0.6, -0.25), 1.0, v3(3.2, 3.1, 2.9))
+    let snow = Material3D {
+        albedo: v3(0.92, 0.95, 1.0), roughness: 0.85,
+        subsurface: 0.6, subsurface_radius: v3(0.03, 0.035, 0.04),
+    }
+    let drift = SphereCloud3D {}
+    let rng: u32 = 0x51ed_270bu32
+    for row in 0..60u32 {
+        for col in 0..120u32 {
+            let x = (col.to_f32() + sp_lcg01(mut rng)) * 0.05 - 3.0
+            let z = (row.to_f32() + sp_lcg01(mut rng)) * 0.05 - 1.5
+            drift.push(v3(x, -0.06 + sp_lcg01(mut rng) * 0.03, z), 0.05 + sp_lcg01(mut rng) * 0.02)
+        }
+    }
+    drift.push(v3(0.0, 0.42, 0.0), 0.42)
+    s.sphere_cloud(drift, Transform3D {}, snow)
+    let flakes = SphereCloud3D {}
+    for i in 0..6u32 {
+        flakes.push_droplet(Droplet {
+            pos: v3(-1.5 + i.to_f32() * 0.6, 1.4, 0.0), radius: 0.03, vel: v3(0.0, -fall, 0.0),
+            stretch: 0.7, axis: .Some(v3(0.0, 1.0, 0.0)),
+        })
+    }
+    s.sphere_cloud(flakes, Transform3D {}, snow)
+    sp_trace_size(g, s, SNOW_W, SNOW_H)?
+}
+
+/// Mean green over the pixels of a box, and how many of them are lit at all.
+priv fn sp_box(buf: [f32], x0: u32, y0: u32, x1: u32, y1: u32) -> (f32, u32) {
+    let sum: f32 = 0.0
+    let lit: u32 = 0u32
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let g = buf[(y.to_u64() * SNOW_W.to_u64() + x.to_u64()) * 4 + 1]
+            sum += g
+            if g > 0.0 { lit += 1u32 }
+        }
+    }
+    (sum / ((x1 - x0) * (y1 - y0)).to_f32(), lit)
+}
+
+test "bloodshot.gpu: SphereCloud3D snow is lit, shadowed and blurred by its fall" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { Host, std.sys.SystemFs, ui.WindowHost } {
+        let still = sp_snow(0.0)?
+        let fall = sp_snow(0.3)?
+        assert sp_all_finite_nonneg(fall.view_of())
+        let rgba: Vec<u8> = []
+        for i in 0..fall.len() {
+            rgba.push(if i % 4 == 3 { 255u8 } else { (std.f32.sqrt(fall[i].min(1.0)) * 255.0).to_u8() })
+        }
+        std.sys.Fs.make_dir_all("target/snow-cloud") ?? ()
+        write_rgba_png(rgba.view_of(), SNOW_W.to_u64(), SNOW_H.to_u64(), ui.tokens.Theme.Dark, "target/snow-cloud/fall.png")?
+
+        // Open drift is bright. The snowball shades it to the left of its foot.
+        let (open, _) = sp_box(fall.view_of(), 120u32, 79u32, 180u32, 83u32)
+        let (shade, _) = sp_box(fall.view_of(), 50u32, 79u32, 72u32, 83u32)
+        assert open > 0.3 && shade < open * 0.35
+        // The key comes from the right, so that side of the snowball is the bright one.
+        let (day, _) = sp_box(fall.view_of(), 102u32, 58u32, 112u32, 68u32)
+        let (dusk, _) = sp_box(fall.view_of(), 79u32, 58u32, 86u32, 68u32)
+        assert day > 0.3 && dusk < day * 0.6
+        // A falling flake covers more pixels than a still one, each with less light, in the same total.
+        let (still_mean, still_lit) = sp_box(still.view_of(), 15u32, 4u32, 175u32, 40u32)
+        let (fall_mean, fall_lit) = sp_box(fall.view_of(), 15u32, 4u32, 175u32, 40u32)
+        assert still_lit > 0u32 && fall_lit > still_lit * 2u32
+        assert (fall_mean / still_mean - 1.0).abs() < 0.15
+        // Nothing between two streaks.
+        let (_, gap) = sp_box(fall.view_of(), 36u32, 4u32, 48u32, 40u32)
+        assert gap == 0u32
+    }
+}
+
+test "bloodshot.gpu: SphereCloud3D leaves with the frame that stops submitting it" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { Host } {
+        let (g, s, _) = sp_base_scene(0u32, 4u32, 2u32)
+        let base = trace_size(g, s, SP_W, SP_H)?
+        let (gc, sc, _) = sp_base_scene(0u32, 4u32, 2u32)
+        let cloud = SphereCloud3D {}
+        cloud.push(v3(0.0, 0.0, 0.0), 0.75)
+        sc.sphere_cloud(cloud, Transform3D {}, Material3D { albedo: v3(0.9, 0.1, 0.1) })
+        let with_cloud = sp_trace(gc, sc)?
+        assert !sp_bits_equal(base.view_of(), with_cloud.view_of())
+        let after = trace_size(g, s, SP_W, SP_H)?
+        assert sp_bits_equal(base.view_of(), after.view_of())
+        // The same cloud, back on the device after a frame without it.
+        let again = sp_trace(gc, sc)?
+        assert sp_bits_equal(with_cloud.view_of(), again.view_of())
+    }
+}

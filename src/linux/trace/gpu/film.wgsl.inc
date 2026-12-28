@@ -7,7 +7,7 @@ struct Batch {
     lattice:vec4f, probes:vec4f, history:vec4f, bank:vec4f, box:vec4f, extent:vec4f,
     size:vec2u, top:u32, lights:u32,
     origin:u32, rows:u32, first:u32, end:u32,
-    skyOffset:u32, skySize:vec2u,
+    skyOffset:u32, spheres:u32, skySize:vec2u,
     mode:u32, envP:f32, backdrop:u32, diBase:u32,
     diOrigin:u32, diRows:u32, diFields:u32, cells:u32, iteration:u32, panes:u32,
     stellar:u32, draws:u32, orbit:u32, count:u32,
@@ -29,6 +29,7 @@ struct Object {
 // list is none in an inner node, whose right child is at next.
 struct Node { low:vec3f, list:u32, high:vec3f, next:u32, }
 struct Vertex { a:vec4f, b:vec4f, }
+struct Sphere { p:vec3f, n:vec3f, tint:vec3f, }
 struct Tables { net:array<u32,65536>, energy:array<vec2f>, }
 struct Pixel {
     total:vec4f, normalZ:vec4f, tintRough:vec4f,

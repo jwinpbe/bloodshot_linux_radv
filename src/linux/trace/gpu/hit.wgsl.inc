@@ -112,7 +112,10 @@ fn traverse(r:Ray,t:f32,mask:u32,start:f32,end:f32)->Hit {
     var sp=0u;
     var i=cam.top;
     var a=nodeAt(i);
-    if(!overlaps(a,r.o,inv,h.t)) {return h;}
+    if(!overlaps(a,r.o,inv,h.t)) {
+        if(hasSphere) {return sphereTrace(r,t,mask,start,h);}
+        return h;
+    }
     loop {
         if(a.list==none) {
             let l=i+1u;
@@ -233,6 +236,10 @@ fn traverse(r:Ray,t:f32,mask:u32,start:f32,end:f32)->Hit {
         }
         if(!tpop) {break;}
     }
+    if(hasSphere && !stop) {
+        let s=sphereTrace(r,t,mask,start,h);
+        if(s.id!=none) {h=s;}
+    }
     return h;
 }
 // True any-hit. Tests opaque casters outside group skip, or with own set, every caster inside it.
@@ -243,7 +250,10 @@ fn occluded(r:Ray,t:f32,start:f32,end:f32,skip:u32,own:bool)->bool {
     var sp=0u;
     var i=cam.top;
     var a=nodeAt(i);
-    if(!overlaps(a,r.o,inv,end)) {return false;}
+    if(!overlaps(a,r.o,inv,end)) {
+        if(hasSphere) {return sphereOccluded(r,t,start,end,skip,own);}
+        return false;
+    }
     loop {
         if(a.list==none) {
             let l=i+1u;
@@ -350,6 +360,7 @@ fn occluded(r:Ray,t:f32,start:f32,end:f32,skip:u32,own:bool)->bool {
         i=bvhStack[(sp<<6u)|wgLane];
         a=nodeAt(i);
     }
+    if(hasSphere && !found) {return sphereOccluded(r,t,start,end,skip,own);}
     return found;
 }
 fn intersect(r:Ray,t:f32,mask:u32,end:f32)->Hit {

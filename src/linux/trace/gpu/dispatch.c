@@ -30,6 +30,9 @@ static const char pages[]={
 static const char hearth[]={
 #embed "plume.wgsl.inc"
 ,0};
+static const char spheres[]={
+#embed "spheres.wgsl.inc"
+,0};
 static const char kernels[]={
 #embed "film.wgsl.inc"
 ,
@@ -73,7 +76,7 @@ enum : uint64_t {
   PaneOn=1u<<8, StarOn=1u<<9, PaintOn=1u<<10, FogOn=1u<<11, SkinOn=1u<<12, FiberOn=1u<<13, FuzzOn=1u<<14, PomOn=1u<<15,
   TransShadowOn=1u<<16, SolidGlassOn=1u<<17, FullMapsOn=1u<<18, MotionOn=1u<<19, SrtOn=1u<<20, ThinFilmOn=1u<<21,
   EnvOn=1u<<22, AnisoOn=1u<<23, DiffuseRoughOn=1u<<24, CoatTintOn=1u<<25, BackTransOn=1u<<26, MistOn=1u<<27,
-  ContactOn=1u<<28, Paged=1u<<29, FireOn=1u<<30, MediaOn=1u<<31
+  ContactOn=1u<<28, Paged=1u<<29, FireOn=1u<<30, MediaOn=1u<<31, SphereOn=1ull<<32
 };
 enum { Cache=12 };
 typedef struct {
@@ -134,14 +137,15 @@ static uint64_t capability(const Exposure *e) {
   if (w->env_p>0.f) key|=EnvOn;
   if (c[BS_CAM_AIR_SIGMA_S] || c[BS_CAM_AIR_SIGMA_A]) key|=AirOn;
   if (c[BS_CAM_CLOSE_TAN_HALF_FOV] || w->bank->deform) key|=MotionOn;
-  for (unsigned j=0;j<w->count;j++) {
+  if (w->spheres) key|=SphereOn;
+  for (unsigned j=0;j<w->count+w->sphere_clouds;j++) {
     const Object *o=w->objects+j;
     const Material *m=&o->m;
-    if (o->moves) {
+    if (j<w->count && o->moves) {
       key|=MotionOn;
       if (m->close_origin.w==BS_MOTION_SRT) key|=SrtOn;
     }
-    if (w->bank->meshes[o->mesh].span.count&PaintBit) key|=PaintOn;
+    if (j<w->count && (w->bank->meshes[o->mesh].span.count&PaintBit)) key|=PaintOn;
     if (m->finish.w==BS_DRAW_FOG) continue;
     if (m->finish.w==BS_DRAW_PLUME) { key|=FireOn; continue; }
     if (m->finish.w==BS_DRAW_STAR) key|=StarOn;
@@ -205,9 +209,13 @@ static Kernels *compile(Compute *g,SharedCache *sc,uint64_t key,bool seed,bool b
         "Env","Aniso","DiffuseRough","CoatTint","BackTrans","Mist","Contact"};
     const char *thermal=key&FireOn ? hearth : "const hasFire=false;fn sampleVolume(p:vec3f)->vec4f {return vec4f(0); }\n";
     const char *media_hdr=key&MediaOn ? "const hasMedia=true;\n" : "const hasMedia=false;\n";
+    const char *balls=key&SphereOn ? spheres : "const hasSphere=false;\n"
+        "fn sphereTrace(r:Ray,t:f32,mask:u32,start:f32,near:Hit)->Hit {return near;}\n"
+        "fn sphereOccluded(r:Ray,t:f32,start:f32,end:f32,skip:u32,own:bool)->bool {return false;}\n"
+        "fn sphereFrame(ix:u32,p:vec3f,fallback:vec3f,t:f32)->Sphere {return Sphere();}\n";
     const char *header=key&Paged ? pages : tables;
-    size_t tlen=strlen(thermal),mlen=strlen(media_hdr),hlen=strlen(header);
-    char *source=malloc(1024+tlen+mlen+hlen+sizeof kernels);
+    size_t tlen=strlen(thermal),mlen=strlen(media_hdr),blen=strlen(balls),hlen=strlen(header);
+    char *source=malloc(1024+tlen+mlen+blen+hlen+sizeof kernels);
     if (!source) return NULL;
     int n=0;
     for (unsigned i=0;i<sizeof flags/sizeof flags[0];i++) {
@@ -220,6 +228,8 @@ static Kernels *compile(Compute *g,SharedCache *sc,uint64_t key,bool seed,bool b
     pos+=tlen;
     memcpy(source+pos,media_hdr,mlen);
     pos+=mlen;
+    memcpy(source+pos,balls,blen);
+    pos+=blen;
     memcpy(source+pos,header,hlen);
     memcpy(source+pos+hlen,kernels,sizeof kernels);
     const char *names[3]={"trace",seed ? "seed" : NULL,bake ? "bake" : NULL};
@@ -304,7 +314,7 @@ static const char *trace(Compute *g,TraceBuffers *b,uint64_t key,Exposure *e,con
   bs_push(g);
   const char *err=pt_pack(g,b,e->world,layout,&packet);
   if (!bs_pop(g)) {
-    b->bank_version=b->maps_version=0;
+    b->bank_version=b->maps_version=b->spheres_version=0;
     return "cannot upload wgpu trace tables";
   }
   if (err) return err;

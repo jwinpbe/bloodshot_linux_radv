@@ -187,11 +187,27 @@ fn face(h:Hit,time:f32)->Face {
     let st=vertexAt(a).b.zw;
     return Face(a,b,c,delta,pose0,p,edge,other,n,g,st,vertexAt(b).b.zw-st,vertexAt(c).b.zw-st,length(shade));
 }
+fn isSphere(id:u32)->bool {return hasSphere && id>=cam.draws;}
+// The outward shading normal alone, for a shadow ray crossing a dielectric.
+fn shadingNormal(h:Hit,r:Ray,time:f32)->vec3f {
+    if(isSphere(h.id)) {return sphereFrame(h.index,r.o+r.d*h.t,-r.d,time).n;}
+    return face(h,time).normal;
+}
+fn sphereSurface(h:Hit,r:Ray,time:f32,width:f32)->Surface {
+    let m=objects[h.id];
+    let s=sphereFrame(h.index,r.o+r.d*h.t,-r.d,time);
+    let front=dot(s.n,r.d)<=0.;
+    let n=select(-s.n,s.n,front);
+    let f=basis(n);
+    return Surface(s.p,f,f,n,saturate(m.base.xyz*s.tint),m.emit.xyz,m.base.w,m.optic.y,m.emit.w,front,
+                   saturate(m.x.w),1.,width,n,vec2f(1,0),vec2f(0));
+}
 fn faceAxes(f:Face,n:vec3f)->mat3x3f {
     let det=f.u.x*f.v.y-f.u.y*f.v.x;
     return tangent(n,(f.edge*f.v.y-f.other*f.u.y)*select(1.,-1.,det<0.),(f.other*f.u.x-f.edge*f.v.x)*det);
 }
 fn surface(h:Hit,r:Ray,time:f32,width:f32,frame:mat3x3f,raster:bool,allowPom:bool)->Surface {
+    if(isSphere(h.id)) {return sphereSurface(h,r,time,width);}
     let m=objects[h.id];
     let surf=face(h,time);
     let a=surf.a;
@@ -400,6 +416,11 @@ fn skinHit(id:u32,start:vec3f,axis:vec3f,reach:f32,time:f32,width:f32,side:f32)-
     var at:SkinPoint;
     let h=intersect(Ray(start,-axis),time,nearestShadow,reach);
     if(h.id!=id) {return at;}
+    if(isSphere(id)) {
+        let s=sphereFrame(h.index,start-axis*h.t,axis,time);
+        if(dot(s.n,axis)*side<.66) {return at;}
+        return SkinPoint(s.p,s.n,s.n,true);
+    }
     let m=objects[id];let f=face(h,time);
     var n=f.normal;
     if(dot(n,axis)*side<.66 || abs(dot(f.g,axis))<.66) {return at;}
