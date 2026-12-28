@@ -45,7 +45,7 @@ typedef struct {
   const Material *inside;
   float start,pdf,width,spread,walked,last_dist; // walked: straight path through panes; last_dist: clear-shadow MIS
   uint32_t mask;
-  unsigned depth;
+  unsigned depth,crossed;
   bool camera,mirror,receiver,caustic;
 } Beam;
 
@@ -82,7 +82,7 @@ static void arrive(Pick *p,const Beam *b,Hit h) {
   const World *w=p->w;
   V d=b->r.d;
   if (!found(h)) {
-    if (b->depth<p->limit) deposit(p->sky.part,b,pt_escaped(&p->air,d,0,NULL,NULL,rgb(0)),NULL);
+    if (b->depth<p->limit+b->crossed) deposit(p->sky.part,b,pt_escaped(&p->air,d,0,NULL,NULL,rgb(0)),NULL);
     if (w->dome) deposit(p->sky.part,b,pt_escaped_direct(&p->dome,d,b->pdf,NULL,rgb(0)),NULL);
     for (unsigned j=0;j<p->slots;j++) {
       const Object *o=w->objects+p->ids[j];
@@ -156,7 +156,7 @@ static void scatter(Pick *p,const Beam *b,const Surface *s,const Lobes *l,unsign
     bool back=dot(d,normal)<0 || (!l->fiber && !l->through && dot(d,s->geometric)<=0);
     if (back && !l->fiber && (!l->through || z<l->ps+l->pc)) continue;
     V f[3];
-    Beam c={.mask=reflection_mask(l->m),.depth=b->depth+1,.receiver=!b->depth,.width=b->width};
+    Beam c={.mask=reflection_mask(l->m),.depth=b->depth+1,.receiver=!b->depth,.width=b->width,.crossed=b->crossed};
     c.pdf=split(l,d,1,f);
     if (!(c.pdf>1.e-9f)) continue;
     for (int j=0;j<3;j++) c.part[j]=b->part[1]*f[j]/(c.pdf*count);
@@ -177,7 +177,7 @@ static void shade(Pick *p,const Beam *b,const Surface *s,const Material *m,unsig
     p->indirect+=whole(b)*pt_direct(w,s,&l,p->time,n,b->depth,true,NULL,NULL);
     return;
   }
-  bool last=b->depth+1==p->limit && !(b->depth && l.ps+l.pc>0);
+  bool last=b->depth+1==p->limit+b->crossed && !(b->depth && l.ps+l.pc>0);
   for (unsigned j=0;j<p->slots;j++) {
     const Material *lamp=&w->objects[p->ids[j]].m;
     if (!w->objects[p->ids[j]].pmf) continue;
@@ -264,10 +264,11 @@ static bool cross_glass(Pick *p,Beam *b,Hit h,const Surface *s,float ior,float s
     float bare=fresnel(ci,1/ior,&ct);
     R=(m->film.x>0 ? pt_film(m,ci) : rgb(bare))*sat(specular);
     V beer=exp3(-m->medium.xyz*(m->media.w/hi(ct,.1f)));
-    V omR=rgb(1)-R;
-    V tail=vmax(rgb(1)-(R*R)*(beer*beer),rgb(1.e-6f));
-    R=R+(omR*omR*R)*(beer*beer)/tail;
-    T=(omR*omR)*beer/tail;
+    V r_slab,t_slab;
+    pt_thin_slab(R,beer,&r_slab,&t_slab);
+    R=r_slab;
+    T=t_slab;
+    if (b->crossed<16u) b->crossed++;
     mirror=reflect(d,s->frame.z);
   } else {
     bool pane=m->finish.w==BS_DRAW_PANE,entry=pane ? dot(d,m->z.xyz)<0 : s->front;
@@ -286,8 +287,7 @@ static bool cross_glass(Pick *p,Beam *b,Hit h,const Surface *s,float ior,float s
   }
   bool plate=m->finish.w==BS_DRAW_PANE;
   bool thin_wall=m->finish.w==BS_DRAW_INSTANCE && m->media.w>0;
-  bool cs=thin_wall && ((((uint32_t)m->origin.w&BS_DRAW_TRANSPARENT_SHADOWS_BIT)!=0u) ||
-                        (pt_clear_shadow(p->w) && m->optic.z==0));
+  bool cs=thin_wall && pt_thin_clear_shadow(p->w,m);
   turn.r=(Ray){offset(at,normal),mirror};
   turn.mask=plate ? Indirect : reflection_mask(m);
   turn.mirror=true;
@@ -317,7 +317,7 @@ static float masked(const World *w,const Object *o,const Surface *s,unsigned slo
 static void walk(Pick *p,Beam b) {
   const World *w=p->w;
   const float *c=w->c;
-  for (unsigned step=0;step<Crossings && b.depth<=p->limit && peak(whole(&b))>0;step++) {
+  for (unsigned step=0;step<Crossings && b.depth<=p->limit+b.crossed && peak(whole(&b))>0;step++) {
     Hit h=pt_hit(w,b.r,p->time,b.mask,b.start,FLT_MAX);
     if (b.inside) {
       const Material *in=b.inside;
@@ -335,7 +335,7 @@ static void walk(Pick *p,Beam b) {
     if (!found(h) || w->objects[h.id].m.finish.w>0) { arrive(p,&b,h); return; }
     const Object *o=w->objects+h.id;
     const Material *m=&o->m;
-    bool terminal=b.depth==p->limit;
+    bool terminal=b.depth==p->limit+b.crossed;
     if (!terminal && m->medium.w<=1 && !m->pbr.y && peak(m->emit.xyz)>0) {
       glow(p,&b,pt_emitted(w,o,b.r.o+h.t*b.r.d,-b.r.d),m);
       return;

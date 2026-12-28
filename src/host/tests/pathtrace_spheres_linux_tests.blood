@@ -268,83 +268,99 @@ priv fn sp_shade_run() needs { Host } fails { Error } {
     for i in 0..3 { assert (second_c[i] - first_wall[i]).abs() < 0.08 }
 }
 
-priv fn sp_spawn_child(role: str) -> str
+/// On Linux, runs `role` in a forced-wgpu child unless the caller asked for CPU.
+/// Falls back to the in-process CPU body when no Vulkan adapter exists and the caller
+/// did not explicitly request wgpu.
+priv fn sp_linux_wgpu(role: str) -> bool
     needs { std.sys.Env, std.sys.Process, std.sys.Stdio } fails { Error, std.sys.IoError } {
-    let cmd = std.sys.command("/usr/bin/env")
-    cmd.args = [
-        "-u", "BLOODSHOT_STRIP_PIXELS", "-u", "BLOODSHOT_BATCH_SPP", "-u", "BLOODSHOT_TRACE_FAULT",
-        "-u", "BLOODSHOT_AOV_DIR", "-u", "BLOODSHOT_TRACE", "-u", "BLOODSHOT_GPU_INFO",
-        "BLOODSHOT_TRACE=wgpu", "BLOODSHOT_GPU_INFO=1", "$SP_WGPU_ROLE=$role",
-    ]
-    cmd.args.push(std.sys.Process.self_path()?)
-    cmd.args.append_move(std.os.args())
-    let out = std.sys.Process.run_status(cmd)?
-    if !(out.status is std.sys.Exit.Code { code: 0u8 }) {
-        std.sys.Stdio.eprintln("spheres child $role: ${out.stdout}\n${out.stderr}")
-        fail err(ErrorKind.Host, "spheres child $role failed")
+    if std.os.target() != .Linux { return false }
+    let caller_trace = std.sys.Env.var("BLOODSHOT_TRACE") ?? ""
+    if caller_trace == "cpu" { return false }
+    let out = reexec_self_with_env(
+        [
+            "BLOODSHOT_STRIP_PIXELS", "BLOODSHOT_BATCH_SPP", "BLOODSHOT_TRACE_FAULT",
+            "BLOODSHOT_AOV_DIR", "BLOODSHOT_TRACE", "BLOODSHOT_GPU_INFO",
+        ],
+        [
+            ("BLOODSHOT_TRACE", "wgpu"), ("BLOODSHOT_GPU_INFO", "1"),
+            (SP_WGPU_ROLE, role.clone()),
+        ],
+    )?
+    if out.status is std.sys.Exit.Code { code: 0u8 } {
+        assert out.stderr.contains("trace: wgpu ")
+        assert !out.stderr.contains("trace: CPU")
+        return true
     }
-    out.stderr
+    let text = "${out.stdout}${out.stderr}"
+    if caller_trace != "wgpu" && (text.contains("no Vulkan compute adapter") || text.contains("ui wgpu: no adapter")) {
+        std.sys.Stdio.eprintln("spheres $role: skipping wgpu (no Vulkan adapter), running CPU fallback")
+        return false
+    }
+    fail err(ErrorKind.Host, "spheres child $role failed: ${out.stdout}\n${out.stderr}")
 }
 
 /// Runs the child half of a test. False in the parent.
 priv fn sp_wgpu_child() -> bool
-    needs { Host, std.sys.Fs, ui.WindowHost, std.sys.Env }
+    needs { Host, std.sys.Fs, ui.WindowHost, std.sys.Env, std.sys.Stdio }
     fails { Error } {
     let role = std.sys.Env.var(SP_WGPU_ROLE) ?? ""
     if role.is_empty() { return false }
-    if role == "snow" {
-        sp_snow_run()?
-        return true
+    try {
+        sp_body(role)?
+        true
+    } catch {
+        Error { detail, .. } => {
+            std.sys.Stdio.eprintln("spheres child $role: $detail")
+            fail err(ErrorKind.Host, detail)
+        }
     }
-    if role == "leaves" {
-        sp_leaves_run()?
-        return true
+}
+
+priv fn sp_body(role: str) needs { Host, std.sys.Fs, ui.WindowHost } fails { Error } {
+    match role {
+        "snow" => { sp_snow_run()? }
+        "leaves" => { sp_leaves_run()? }
+        "shade" => { sp_shade_run()? }
+        _ => fail err(ErrorKind.Host, "unknown spheres role: $role")
     }
-    if role == "shade" {
-        sp_shade_run()?
-        return true
+}
+
+priv fn sp_run(role: str)
+    needs { Host, std.sys.Fs, ui.WindowHost, std.sys.Env, std.sys.Process, std.sys.Stdio }
+    fails { Error, std.sys.IoError } {
+    if sp_wgpu_child()? { return }
+    let wants_wgpu = std.os.target() == .Linux && (std.sys.Env.var("BLOODSHOT_TRACE") ?? "") != "cpu"
+    if sp_linux_wgpu(role)? { return }
+    if wants_wgpu {
+        try { sp_body(role)? } catch {
+            Error { detail, .. } => {
+                assert detail.contains("ui_host") || detail.contains("WindowShell") ||
+                    detail.contains("no adapter") || detail.contains("canvas_arm_base")
+                std.sys.Stdio.eprintln("spheres $role: CPU fallback needs a GPU window ($detail), skipping")
+            }
+        }
+        return
     }
-    fail err(ErrorKind.Host, "unknown spheres role: $role")
+    sp_body(role)?
 }
 
 test "bloodshot.gpu: SphereCloud3D snow is lit, shadowed and blurred by its fall" {
     if std.os.target() is .Windows | .Wasm { return }
     provide { Host, std.sys.SystemFs, ui.WindowHost, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemStdio } {
-        if sp_wgpu_child()? { return }
-        if std.os.target() == .Linux && (std.sys.Env.var("BLOODSHOT_TRACE") ?? "") != "cpu" {
-            let log = sp_spawn_child("snow")?
-            assert log.contains("trace: wgpu ")
-            assert !log.contains("trace: CPU")
-            return
-        }
-        sp_snow_run()?
+        sp_run("snow")?
     }
 }
 
 test "bloodshot.gpu: SphereCloud3D leaves with the frame that stops submitting it" {
     if std.os.target() is .Windows | .Wasm { return }
     provide { Host, std.sys.SystemFs, ui.WindowHost, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemStdio } {
-        if sp_wgpu_child()? { return }
-        if std.os.target() == .Linux && (std.sys.Env.var("BLOODSHOT_TRACE") ?? "") != "cpu" {
-            let log = sp_spawn_child("leaves")?
-            assert log.contains("trace: wgpu ")
-            assert !log.contains("trace: CPU")
-            return
-        }
-        sp_leaves_run()?
+        sp_run("leaves")?
     }
 }
 
 test "bloodshot.gpu: sphere clouds keep distinct materials, tints, shadow-group skip and versioned swaps" {
     if std.os.target() is .Windows | .Wasm { return }
     provide { Host, std.sys.SystemFs, ui.WindowHost, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemStdio } {
-        if sp_wgpu_child()? { return }
-        if std.os.target() == .Linux && (std.sys.Env.var("BLOODSHOT_TRACE") ?? "") != "cpu" {
-            let log = sp_spawn_child("shade")?
-            assert log.contains("trace: wgpu ")
-            assert !log.contains("trace: CPU")
-            return
-        }
-        sp_shade_run()?
+        sp_run("shade")?
     }
 }

@@ -86,13 +86,8 @@ static void png_memory_read(png_structp png, png_bytep out, png_size_t len) {
   mem->pos += len;
 }
 
-static uint8_t u16_to_u8(uint8_t hi, uint8_t lo) {
-  uint32_t s = ((uint32_t)hi << 8) | lo;
-  return (uint8_t)((s * 255u + 32767u) / 65535u);
-}
-
-// Detects 16-bit grayscale/RGB/GA/RGBA PNGs. Untagged and sRGB ones use the
-// custom rounding path below for parity with flash_limit.blood; gAMA/iCCP
+// Detects 16-bit grayscale/RGB/GA/RGBA PNGs. Untagged, sRGB and iCCP PNGs
+// decode through the fixed-point 16-to-8 libpng path below; non-sRGB gAMA
 // color-managed PNGs fall back to libpng's simplified read path instead.
 static bool png_is_16bit(const uint8_t *data, size_t size) {
   if (size < 33 || png_sig_cmp(data, 0, 8) ||
@@ -100,26 +95,6 @@ static bool png_is_16bit(const uint8_t *data, size_t size) {
     return false;
   uint8_t depth = data[24], color = data[25];
   return depth == 16 && (color == 0 || color == 2 || color == 4 || color == 6);
-}
-
-static void convert_row16(const uint8_t *src, uint8_t *dst, png_uint_32 w,
-                          int channels) {
-  for (png_uint_32 x = 0; x < w; x++) {
-    const uint8_t *p = src + (size_t)x * (size_t)channels * 2;
-    uint8_t *q = dst + (size_t)x * 4;
-    if (channels >= 3) {
-      q[0] = u16_to_u8(p[0], p[1]);
-      q[1] = u16_to_u8(p[2], p[3]);
-      q[2] = u16_to_u8(p[4], p[5]);
-      q[3] = channels == 4 ? u16_to_u8(p[6], p[7]) : 255u;
-    } else {
-      uint8_t g = u16_to_u8(p[0], p[1]);
-      q[0] = g;
-      q[1] = g;
-      q[2] = g;
-      q[3] = channels == 2 ? u16_to_u8(p[2], p[3]) : 255u;
-    }
-  }
 }
 
 static bool decode_png16(const uint8_t *data, size_t size, unsigned *wp,
@@ -134,7 +109,7 @@ static bool decode_png16(const uint8_t *data, size_t size, unsigned *wp,
     return false;
   }
   PngMemory mem = {data, size, 0};
-  uint8_t *volatile pixels = NULL, *volatile raw = NULL, *volatile row = NULL;
+  uint8_t *volatile pixels = NULL;
   png_bytep *volatile rows = NULL;
   bool ok = false;
   if (setjmp(png_jmpbuf(png)))
@@ -148,10 +123,6 @@ static bool decode_png16(const uint8_t *data, size_t size, unsigned *wp,
   if (depth != 16 || (color != 0 && color != 2 && color != 4 && color != 6) ||
       !w || !h || (uint64_t)w * h > 33554432)
     goto done;
-  if (png_get_valid(png, info, PNG_INFO_iCCP)) {
-    *fallback = true;
-    goto done;
-  }
   if (png_get_valid(png, info, PNG_INFO_gAMA)) {
     double gamma = 0.45455;
     png_get_gAMA(png, info, &gamma);
@@ -160,39 +131,27 @@ static bool decode_png16(const uint8_t *data, size_t size, unsigned *wp,
       goto done;
     }
   }
-  int channels = color == 0 ? 1 : color == 2 ? 3 : color == 4 ? 2 : 4;
-  if (png_get_valid(png, info, PNG_INFO_tRNS) &&
-      (color == 0 || color == 2)) {
+  bool trns = png_get_valid(png, info, PNG_INFO_tRNS) &&
+              (color == 0 || color == 2);
+  if (trns)
     png_set_tRNS_to_alpha(png);
-    channels++;
-  }
-  pixels = malloc(4ull * w * h);
-  if (!pixels)
-    goto done;
-  int passes = png_set_interlace_handling(png);
+  png_set_scale_16(png);
+  if (color == 0 || color == 4)
+    png_set_gray_to_rgb(png);
+  if ((color == 0 || color == 2) && !trns)
+    png_set_add_alpha(png, 0xff, PNG_FILLER_AFTER);
+  png_set_interlace_handling(png);
   png_read_update_info(png, info);
   png_size_t rowbytes = png_get_rowbytes(png, info);
-  if (rowbytes != (png_size_t)w * (png_size_t)channels * 2)
+  if (rowbytes != (png_size_t)w * 4)
     goto done;
-  if (passes <= 1) {
-    row = malloc(rowbytes);
-    if (!row)
-      goto done;
-    for (png_uint_32 y = 0; y < h; y++) {
-      png_read_row(png, row, NULL);
-      convert_row16(row, pixels + (size_t)y * w * 4, w, channels);
-    }
-  } else {
-    raw = malloc((size_t)h * rowbytes);
-    rows = malloc(sizeof(*rows) * (size_t)h);
-    if (!raw || !rows)
-      goto done;
-    for (png_uint_32 y = 0; y < h; y++)
-      rows[y] = raw + (size_t)y * rowbytes;
-    png_read_image(png, rows);
-    for (png_uint_32 y = 0; y < h; y++)
-      convert_row16(rows[y], pixels + (size_t)y * w * 4, w, channels);
-  }
+  pixels = malloc((size_t)h * rowbytes);
+  rows = malloc(sizeof(*rows) * (size_t)h);
+  if (!pixels || !rows)
+    goto done;
+  for (png_uint_32 y = 0; y < h; y++)
+    rows[y] = pixels + (size_t)y * rowbytes;
+  png_read_image(png, rows);
   png_read_end(png, NULL);
   *wp = w;
   *hp = h;
@@ -200,9 +159,7 @@ static bool decode_png16(const uint8_t *data, size_t size, unsigned *wp,
   pixels = NULL;
   ok = true;
 done:
-  free(raw);
   free(rows);
-  free(row);
   free(pixels);
   png_destroy_read_struct(&png, &info, NULL);
   return ok;

@@ -95,10 +95,8 @@ static inline bool pt_step_glass(
     float bare=fresnel(ci,eta,&ct_raw),ct=hi(ct_raw,.1f);
     V R=(m->film.x>0 ? pt_film(m,ci) : rgb(bare))*sat(sw);
     V T=exp3(-m->medium.xyz*(m->media.w/ct));
-    V omR=rgb(1)-R;
-    V denom=vmax(rgb(1)-(R*R)*(T*T),rgb(1.e-6f));
-    V r_slab=R+(omR*omR*R)*(T*T)/denom;
-    V t_slab=(omR*omR)*T/denom;
+    V r_slab,t_slab;
+    pt_thin_slab(R,T,&r_slab,&t_slab);
     V refl=reflect(r->d,s->frame.z),light;
     bool skip_photon=*receiver && w->c[BS_CAM_PHOTONS]>0;
     if (!*inside && !skip_photon && depth+1<*limit && depth<4 && peak(r_slab)>1.e-7f &&
@@ -118,8 +116,7 @@ static inline bool pt_step_glass(
     V d=r->d;
     if (transmit) {
       *weight*=(t_slab/tt)*rt;
-      bool cs=(((uint32_t)m->origin.w&BS_DRAW_TRANSPARENT_SHADOWS_BIT)!=0u) ||
-              (pt_clear_shadow(w) && m->optic.z==0);
+      bool cs=pt_thin_clear_shadow(w,m);
       if (cs && *pdf>0.f) *last_dist+=hit_t;
       else { if (!cs) *caustic=true; *pdf=0; *last_dist=0.f; }
       if (*thin_cross<16u) { ++(*thin_cross); ++(*limit); }

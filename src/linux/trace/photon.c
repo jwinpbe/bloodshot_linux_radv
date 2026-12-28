@@ -152,10 +152,8 @@ static void trace_photon(Focus *f,unsigned id,unsigned key,float time,float spre
       float bare=fresnel(ci,1.f/m->medium.w,&ct_raw),ct=hi(ct_raw,.1f);
       V R=(m->film.x>0.f ? pt_film(m,ci) : rgb(bare))*sat(m->surface.z);
       V T=exp3(-m->medium.xyz*(m->media.w/ct));
-      V omR=rgb(1)-R;
-      V denom=vmax(rgb(1)-(R*R)*(T*T),rgb(1.e-6f));
-      V r_slab=R+(omR*omR*R)*(T*T)/denom;
-      V t_slab=(omR*omR)*T/denom;
+      V r_slab,t_slab;
+      pt_thin_slab(R,T,&r_slab,&t_slab);
       if (!inside) flux*=m->lamp.w;
       float rr=peak(r_slab),tt=peak(t_slab),sum=rr+tt;
       if (sum<=1.e-12f) return;

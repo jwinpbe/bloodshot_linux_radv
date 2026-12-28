@@ -126,33 +126,54 @@ priv const DM_WGPU_ROLE: str = "BLOODSHOT_DYN_MESH_ROLE"
 
 /// Runs the Linux wgpu parent/child handshake. False in the parent.
 priv fn dm_wgpu_child() -> bool
-    needs { Host, ui.WindowHost, std.sys.Env }
+    needs { Host, ui.WindowHost, std.sys.Env, std.sys.Stdio }
     fails { Error } {
     let role = std.sys.Env.var(DM_WGPU_ROLE) ?? ""
     if role.is_empty() { return false }
-    if role == "multi" {
-        dm_multi_dynamic_run()?
-        return true
+    try {
+        if role == "multi" {
+            dm_multi_dynamic_run()?
+            true
+        } else {
+            fail err(ErrorKind.Host, "unknown dynmesh role: $role")
+        }
+    } catch {
+        Error { detail, .. } => {
+            std.sys.Stdio.eprintln("dynmesh child $role: $detail")
+            fail err(ErrorKind.Host, detail)
+        }
     }
-    fail err(ErrorKind.Host, "unknown dynmesh role: $role")
 }
 
-priv fn dm_spawn_child(role: str) -> str
+/// On Linux, runs `role` in a forced-wgpu child unless the caller asked for CPU.
+/// Falls back to the in-process CPU body when no Vulkan adapter exists and the caller
+/// did not explicitly request wgpu.
+priv fn dm_linux_wgpu(role: str) -> bool
     needs { std.sys.Env, std.sys.Process, std.sys.Stdio } fails { Error, std.sys.IoError } {
-    let cmd = std.sys.command("/usr/bin/env")
-    cmd.args = [
-        "-u", "BLOODSHOT_STRIP_PIXELS", "-u", "BLOODSHOT_BATCH_SPP", "-u", "BLOODSHOT_TRACE_FAULT",
-        "-u", "BLOODSHOT_AOV_DIR", "-u", "BLOODSHOT_TRACE", "-u", "BLOODSHOT_GPU_INFO",
-        "BLOODSHOT_TRACE=wgpu", "BLOODSHOT_GPU_INFO=1", "$DM_WGPU_ROLE=$role",
-    ]
-    cmd.args.push(std.sys.Process.self_path()?)
-    cmd.args.append_move(std.os.args())
-    let out = std.sys.Process.run_status(cmd)?
-    if !(out.status is std.sys.Exit.Code { code: 0u8 }) {
-        std.sys.Stdio.eprintln("dynmesh child $role: ${out.stdout}\n${out.stderr}")
-        fail err(ErrorKind.Host, "dynmesh child $role failed")
+    if std.os.target() != .Linux { return false }
+    let caller_trace = std.sys.Env.var("BLOODSHOT_TRACE") ?? ""
+    if caller_trace == "cpu" { return false }
+    let out = reexec_self_with_env(
+        [
+            "BLOODSHOT_STRIP_PIXELS", "BLOODSHOT_BATCH_SPP", "BLOODSHOT_TRACE_FAULT",
+            "BLOODSHOT_AOV_DIR", "BLOODSHOT_TRACE", "BLOODSHOT_GPU_INFO",
+        ],
+        [
+            ("BLOODSHOT_TRACE", "wgpu"), ("BLOODSHOT_GPU_INFO", "1"),
+            (DM_WGPU_ROLE, role.clone()),
+        ],
+    )?
+    if out.status is std.sys.Exit.Code { code: 0u8 } {
+        assert out.stderr.contains("trace: wgpu ")
+        assert !out.stderr.contains("trace: CPU")
+        return true
     }
-    out.stderr
+    let text = "${out.stdout}${out.stderr}"
+    if caller_trace != "wgpu" && (text.contains("no Vulkan compute adapter") || text.contains("ui wgpu: no adapter")) {
+        std.sys.Stdio.eprintln("dynmesh $role: skipping wgpu (no Vulkan adapter), running CPU fallback")
+        return false
+    }
+    fail err(ErrorKind.Host, "dynmesh child $role failed: ${out.stdout}\n${out.stderr}")
 }
 
 priv fn dm_multi_dynamic_run() needs { Host, ui.WindowHost } fails { Error } {
@@ -437,10 +458,16 @@ test "bloodshot.gpu: 40k-vertex deforming mesh renders 1-pose and 2-pose shutter
 test "bloodshot.gpu: multiple dynamic meshes in one frame interleave with static meshes and revert cleanly" {
     provide { Host, ui.WindowHost, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemStdio } {
         if dm_wgpu_child()? { return }
-        if std.os.target() == .Linux && (std.sys.Env.var("BLOODSHOT_TRACE") ?? "") != "cpu" {
-            let log = dm_spawn_child("multi")?
-            assert log.contains("trace: wgpu ")
-            assert !log.contains("trace: CPU")
+        let wants_wgpu = std.os.target() == .Linux && (std.sys.Env.var("BLOODSHOT_TRACE") ?? "") != "cpu"
+        if dm_linux_wgpu("multi")? { return }
+        if wants_wgpu {
+            try { dm_multi_dynamic_run()? } catch {
+                Error { detail, .. } => {
+                    assert detail.contains("ui_host") || detail.contains("WindowShell") ||
+                        detail.contains("no adapter") || detail.contains("canvas_arm_base")
+                    std.sys.Stdio.eprintln("dynmesh multi: CPU fallback needs a GPU window ($detail), skipping")
+                }
+            }
             return
         }
         dm_multi_dynamic_run()?

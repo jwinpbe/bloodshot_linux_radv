@@ -19,6 +19,15 @@ priv fn pl_render(g: Geometry3D, s: Scene3D, x: u32) -> f32 needs { Host } fails
     pick_luma(p[o], p[o + 1], p[o + 2])
 }
 
+priv fn pl_avg16(scene: u64 -> (Geometry3D, Scene3D)) -> f32 needs { Host } fails { Error } {
+    let want = 0.0f32
+    for key in 0..16u64 {
+        let (gk, sk) = scene(key)
+        want += pl_render(gk, sk, PL_MID)? / 16.0
+    }
+    want
+}
+
 priv fn pl_draw_luma(r: PickReport, draw: u32) -> f32 {
     for l in r.lights { if l.draw_index == draw { return l.luma } }
     -1.0
@@ -244,11 +253,7 @@ test "bloodshot.pick.linux: shares add up to the rendered pixel through glass, c
         for kind in ["plain", "dome", "coat", "wet", "metal", "air", "bounce", "clear shadow", "tinted shadow", "pane"] {
             let (g, s) = pl_path_scene(kind, 0)
             let got = pl_pick(g, s, PL_MID)?.total_luma ?? 0.0
-            let want = 0.0f32
-            for key in 0..16u64 {
-                let (gk, sk) = pl_path_scene(kind, key)
-                want += pl_render(gk, sk, PL_MID)? / 16.0
-            }
+            let want = pl_avg16 { key => pl_path_scene(kind, key) }?
             std.sys.Stdio.eprintln("pick path $kind: total=$got rendered=$want")
             assert want > 0.0 && pl_close(got, want, 0.035)
         }
@@ -280,16 +285,50 @@ test "bloodshot.pick.linux: thin-wall glass with a thin film matches the rendere
         let (g, s) = pl_film_scene(film, 0)
         let rep = pl_pick(g, s, PL_MID)?
         let got = rep.total_luma ?? 0.0
-        let want = 0.0f32
-        for key in 0..16u64 {
-            let (gk, sk) = pl_film_scene(film, key)
-            want += pl_render(gk, sk, PL_MID)? / 16.0
-        }
+        let want = pl_avg16 { key => pl_film_scene(film, key) }?
         let (gb, sb) = pl_film_scene(0.0, 0)
         let bare = pl_pick(gb, sb, PL_MID)?.total_luma ?? 0.0
         std.sys.Stdio.eprintln("pick thin film: total=$got rendered=$want bare=$bare")
         assert want > 0.0 && pl_close(got, want, 0.035)
         assert std.f32.abs(got - bare) > 0.04 * want
+    }
+}
+
+priv fn pl_thin_limit_scene(panes: u32, bounces: u32, key: u64) -> (Geometry3D, Scene3D) {
+    let g = Geometry3D {}
+    let panel = g.add(Mesh3D.panel())
+    let s = Scene3D {}
+    s.begin(
+        Camera3D { eye: v3(0.0, 0.8, 3.0), target: v3(0.0, 0.0, 0.0), focus_distance: 3.1, fov_y_deg: 45.0 },
+        Trace3D {
+            sample_key: .Some(key), spp: 1024u32, bounces, firefly_limit: 0.0
+            environment: v3(0.8, 0.8, 0.8)
+        },
+    )
+    s.instance(panel, Transform3D {}.pitch(-std.f32.PI * 0.5).scaled(8.0, 8.0, 1.0),
+        Material3D { albedo: v3(0.12, 0.11, 0.1), roughness: 0.8 })
+    s.softbox(panel, v3(0.0, 1.6, -1.2), v3(1.2, 0.0, 0.0), v3(0.0, 0.8, 0.6), v3(4.0, 3.0, 2.0))
+    for i in 0..panes {
+        let y = 0.15f32 + 0.15f32 * i.to_f32()
+        s.instance(panel, Transform3D.at(v3(0.0, y, 0.0)).pitch(-std.f32.PI * 0.5).scaled(8.0, 8.0, 1.0),
+            Material3D {
+                albedo: v3(1.0, 1.0, 1.0), roughness: 0.0, ior: 1.5, transmission: 1.0
+                thin_thickness: 0.01, transparent_shadows: true
+            })
+    }
+    (move g, move s)
+}
+
+test "bloodshot.pick.linux: thin-wall crossings extend the pick bounce limit to match the render" {
+    if std.os.target() is .MacOs { return }
+    provide { Host, std.sys.SystemStdio } {
+        for (panes, bounces) in [(1u32, 1u32), (4u32, 4u32)] {
+            let (g, s) = pl_thin_limit_scene(panes, bounces, 0)
+            let got = pl_pick(g, s, PL_MID)?.total_luma ?? 0.0
+            let want = pl_avg16 { key => pl_thin_limit_scene(panes, bounces, key) }?
+            std.sys.Stdio.eprintln("pick thin limit panes=$panes bounces=$bounces: total=$got rendered=$want")
+            assert want > 0.0 && got > 0.0 && pl_close(got, want, 0.035)
+        }
     }
 }
 
@@ -321,11 +360,7 @@ test "bloodshot.pick.linux: clear-shadow thin-wall MIS weights lamps with last_d
         let (g, s) = pl_clear_mis_scene(0)
         let rep = pl_pick(g, s, PL_MID)?
         let got = rep.total_luma ?? 0.0
-        let want = 0.0f32
-        for key in 0..16u64 {
-            let (gk, sk) = pl_clear_mis_scene(key)
-            want += pl_render(gk, sk, PL_MID)? / 16.0
-        }
+        let want = pl_avg16 { key => pl_clear_mis_scene(key) }?
         std.sys.Stdio.eprintln("pick clear MIS: total=$got rendered=$want")
         assert want > 0.001 && pl_close(got, want, 0.03)
     }
@@ -365,11 +400,7 @@ test "bloodshot.pick.linux: solid glass clear shadows suppress direct lamp arriv
         let (g, s) = pl_solid_glass_scene(false, 0u32, 1u32, 0)
         let rep = pl_pick(g, s, PL_MID)?
         let got = rep.total_luma ?? 0.0
-        let want = 0.0f32
-        for key in 0..16u64 {
-            let (gk, sk) = pl_solid_glass_scene(false, 0u32, 1u32, key)
-            want += pl_render(gk, sk, PL_MID)? / 16.0
-        }
+        let want = pl_avg16 { key => pl_solid_glass_scene(false, 0u32, 1u32, key) }?
         std.sys.Stdio.eprintln("pick solid clear shadow: total=$got rendered=$want")
         assert want > 0.001 && pl_close(got, want, 0.03)
     }

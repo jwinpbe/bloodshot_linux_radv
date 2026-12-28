@@ -680,13 +680,12 @@ test "image.flash_limit: --mode contrast damps full-frame and localized 8-bit/16
 }
 
 priv fn write_png16_rgb_2x1(
-    path: str, samples: [u16; 6], gama: u32, trns: bool,
+    path: str, samples: [u16; 6], gama: u32, trns: bool, iccp: bool,
 ) needs { std.sys.Fs } fails { std.sys.IoError } {
     let raw: Vec<u8> = []
     raw.push(0u8)
     for i in 0..6u64 {
-        raw.push((samples[i] >> 8).to_u8())
-        raw.push((samples[i] & 0xFFu16).to_u8())
+        raw.push_u16_be(samples[i])
     }
     let z = std.compress.deflate.deflate_zlib_level(raw.view_of(), 6u8)
     let out: Vec<u8> = []
@@ -696,8 +695,27 @@ priv fn write_png16_rgb_2x1(
     append_png_chunk(mut out, [73u8, 72u8, 68u8, 82u8], ihdr)
     if gama > 0u32 {
         let g: Vec<u8> = []
-        write_be32_word(mut g, gama)
+        g.push_u32_be(gama)
         append_png_chunk(mut out, [103u8, 65u8, 77u8, 65u8], g.view_of())
+    }
+    if iccp {
+        let icc: Vec<u8> = Vec.filled(132u64, 0u8)
+        icc[0] = 0u8; icc[1] = 0u8; icc[2] = 0u8; icc[3] = 132u8
+        icc[8] = 2u8; icc[9] = 16u8
+        icc[12] = 109u8; icc[13] = 110u8; icc[14] = 116u8; icc[15] = 114u8
+        icc[16] = 82u8; icc[17] = 71u8; icc[18] = 66u8; icc[19] = 32u8
+        icc[20] = 88u8; icc[21] = 89u8; icc[22] = 90u8; icc[23] = 32u8
+        icc[36] = 97u8; icc[37] = 99u8; icc[38] = 115u8; icc[39] = 112u8
+        icc[70] = 0xF6u8; icc[71] = 0xD6u8
+        icc[73] = 1u8
+        icc[78] = 0xD3u8; icc[79] = 0x2Du8
+        // Stored blocks keep the iCCP chunk at least as long as the 132-byte header libpng requires.
+        let zicc = std.compress.deflate.deflate_zlib_level(icc.view_of(), 0u8)
+        let prof: Vec<u8> = []
+        prof.push_bytes([115u8, 82u8, 71u8, 66u8, 0u8])
+        prof.push(0u8)
+        prof.push_bytes(zicc.view_of())
+        append_png_chunk(mut out, [105u8, 67u8, 67u8, 80u8], prof.view_of())
     }
     if trns {
         let t: [u8; 6] = [0x12u8, 0x34u8, 0x56u8, 0x78u8, 0x9Au8, 0xBCu8]
@@ -717,11 +735,11 @@ test "image.flash_limit: 16-bit PNG decode rounds, expands tRNS alpha, and color
         std.sys.Fs.make_dir_all(root)?
         defer { std.sys.Fs.remove_tree(root) ?? () }
 
-        // Untagged 16-bit RGB keeps the custom rounding path: 0x00FF->1, 0xABCD->171, 0x8000->128.
+        // Untagged 16-bit RGB uses the fixed-point path: 0x00FF->1, 0xABCD->171, 0x8000->128.
         let untagged = std.path.join_in(flavor, root, "untagged.png")
         write_png16_rgb_2x1(untagged, [
             0x00FFu16, 0xABCDu16, 0x8000u16, 0x1234u16, 0x5678u16, 0x9ABCu16,
-        ], 0u32, false)?
+        ], 0u32, false, false)?
         let dec = decode_image_rgba(untagged)?
         assert dec.width == 2u32 && dec.height == 1u32
         assert dec.rgba[0] == 1u8 && dec.rgba[1] == 171u8 && dec.rgba[2] == 128u8 && dec.rgba[3] == 255u8
@@ -731,7 +749,7 @@ test "image.flash_limit: 16-bit PNG decode rounds, expands tRNS alpha, and color
         let trns = std.path.join_in(flavor, root, "trns.png")
         write_png16_rgb_2x1(trns, [
             0x00FFu16, 0xABCDu16, 0x8000u16, 0x1234u16, 0x5678u16, 0x9ABCu16,
-        ], 0u32, true)?
+        ], 0u32, true, false)?
         let dec_t = decode_image_rgba(trns)?
         assert dec_t.rgba[3] == 255u8 && dec_t.rgba[7] == 0u8
         let rgb_t = load_rgb_image(trns)?
@@ -741,11 +759,20 @@ test "image.flash_limit: 16-bit PNG decode rounds, expands tRNS alpha, and color
         let gama = std.path.join_in(flavor, root, "gama.png")
         write_png16_rgb_2x1(gama, [
             0x8000u16, 0x8000u16, 0x8000u16, 0x8000u16, 0x8000u16, 0x8000u16,
-        ], 100000u32, false)?
+        ], 100000u32, false, false)?
         let dec_g = decode_image_rgba(gama)?
         assert dec_g.rgba[0] >= 184u8 && dec_g.rgba[0] <= 188u8
         assert dec_g.rgba[1] >= 184u8 && dec_g.rgba[1] <= 188u8
         assert dec_g.rgba[2] >= 184u8 && dec_g.rgba[2] <= 188u8
         assert dec_g.rgba[3] == 255u8
+
+        // iCCP without gAMA decodes through the fixed-point path: 0x8000 -> 128.
+        let iccp = std.path.join_in(flavor, root, "iccp.png")
+        write_png16_rgb_2x1(iccp, [
+            0x8000u16, 0x8000u16, 0x8000u16, 0x8000u16, 0x8000u16, 0x8000u16,
+        ], 0u32, false, true)?
+        let dec_i = decode_image_rgba(iccp)?
+        assert dec_i.rgba[0] == 128u8 && dec_i.rgba[1] == 128u8
+        assert dec_i.rgba[2] == 128u8 && dec_i.rgba[3] == 255u8
     }
 }

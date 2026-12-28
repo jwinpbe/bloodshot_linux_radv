@@ -243,20 +243,18 @@ priv fn cp_reach_scene(case: u32) -> (Geometry3D, Scene3D) {
 priv fn cp_scissor_exact(cases: [u32]) needs { Host, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { Error, std.sys.IoError } {
     let child = std.sys.Env.var("BLOODSHOT_CROP_CHILD")
     if child is .None {
+        let caller_trace = std.sys.Env.var("BLOODSHOT_TRACE") ?? ""
         for mode in ["cpu", "wgpu"] {
-            let cmd = std.sys.command("/usr/bin/env")
-            cmd.args = ["BLOODSHOT_CROP_CHILD=$mode", "BLOODSHOT_TRACE=$mode"]
-            if mode == "wgpu" {
-                cmd.args.push("BLOODSHOT_GPU_INFO=1")
-            }
-            cmd.args.push(std.sys.Process.self_path()?)
-            cmd.args.append_move(std.os.args())
-            let out = std.sys.Process.run_status(cmd)?
+            let pairs: Vec<(str, str)> = [
+                ("BLOODSHOT_CROP_CHILD", mode.clone()), ("BLOODSHOT_TRACE", mode.clone())
+            ]
+            if mode == "wgpu" { pairs.push(("BLOODSHOT_GPU_INFO", "1")) }
+            let out = reexec_self_with_env(["BLOODSHOT_GPU_INFO"], pairs.view_of())?
             let ok = out.status is std.sys.Exit.Code { code: 0u8 }
             if mode == "wgpu" {
                 if ok {
                     assert out.stderr.contains("trace: wgpu")
-                } else if ("${out.stdout}${out.stderr}").contains("no Vulkan compute adapter") {
+                } else if caller_trace != "wgpu" && ("${out.stdout}${out.stderr}").contains("no Vulkan compute adapter") {
                     std.sys.Stdio.eprintln("crop scissor: skipping wgpu (no Vulkan adapter)")
                 } else {
                     fail err(ErrorKind.Host, "$mode scissor: ${out.stdout}${out.stderr}")
@@ -267,6 +265,16 @@ priv fn cp_scissor_exact(cases: [u32]) needs { Host, std.sys.Env, std.sys.Proces
         }
         return
     }
+    try { cp_scissor_child(cases)? } catch {
+        Error { detail, .. } => {
+            std.sys.Stdio.eprintln("crop scissor child: $detail")
+            fail err(ErrorKind.Host, detail)
+        }
+    }
+}
+
+priv fn cp_scissor_child(cases: [u32]) needs { Host, std.sys.Env } fails { Error } {
+    let child = std.sys.Env.var("BLOODSHOT_CROP_CHILD")
     defer Host.pathtrace_region(0u32, 0u32, 0u32, 0u32)
     let w = 64u32; let h = 48u32
     let wu = w.to_u64()
@@ -278,7 +286,7 @@ priv fn cp_scissor_exact(cases: [u32]) needs { Host, std.sys.Env, std.sys.Proces
         assert cp_nonblack(full)
         for roi in [
             CpRoi { x: 27, y: 13, w: 17, h: 13 }, CpRoi { x: 0, y: 0, w: 7, h: 5 }
-            CpRoi { x: 55, y: 35, w: 7, h: 11 }, CpRoi { x: 19, y: 25, w: 1, h: 1 }
+            CpRoi { x: 57, y: 37, w: 7, h: 11 }, CpRoi { x: 19, y: 25, w: 1, h: 1 }
         ] {
             Host.pathtrace_region(roi.x, roi.y, roi.w, roi.h)
             let sub = cp_trace_ctrl(g, s, w, h, ctrl)?
@@ -355,23 +363,21 @@ test "bloodshot.crop: Linux CPU scissor promotes to full frame for history and A
         let role = std.sys.Env.var("BLOODSHOT_CROP_FULL_ROLE") ?? ""
         if role == "history" { cp_full_history_check()?; return }
         if role == "aov" { cp_full_aov_check()?; return }
-        let exe = std.sys.Process.self_path()?
         let (pid, nonce) = std.sys.Fs.temp_seed("crop-full")
         let dir = "target/crop-full-$pid-$nonce"
         std.sys.Fs.make_dir_all(dir)?
         defer { std.sys.Fs.remove_tree(dir) ?? () }
         for role in ["history", "aov"] {
-            let cmd = std.sys.command("/usr/bin/env")
-            cmd.args = ["-u", "BLOODSHOT_AOV_DIR", "-u", "BLOODSHOT_AOV", "-u", "BLOODSHOT_TRACE"]
+            let pairs: Vec<(str, str)> = [
+                ("BLOODSHOT_TRACE", "cpu"), ("BLOODSHOT_CROP_FULL_ROLE", role.clone())
+            ]
             if role == "aov" {
-                cmd.args.push("BLOODSHOT_AOV_DIR=$dir")
-                cmd.args.push("BLOODSHOT_AOV=albedo")
+                pairs.push(("BLOODSHOT_AOV_DIR", dir.clone()))
+                pairs.push(("BLOODSHOT_AOV", "albedo"))
             }
-            cmd.args.push("BLOODSHOT_TRACE=cpu")
-            cmd.args.push("BLOODSHOT_CROP_FULL_ROLE=$role")
-            cmd.args.push(exe.clone())
-            cmd.args.append_move(std.os.args())
-            let out = std.sys.Process.run_status(cmd)?
+            let out = reexec_self_with_env(
+                ["BLOODSHOT_AOV_DIR", "BLOODSHOT_AOV", "BLOODSHOT_TRACE"], pairs.view_of(),
+            )?
             if !(out.status is std.sys.Exit.Code { code: 0u8 }) {
                 fail err(ErrorKind.Host, "$role full-frame promotion failed: ${out.stdout}${out.stderr}")
             }
@@ -414,51 +420,62 @@ test "bloodshot.crop: scissor is exact through masks, crevice AO, matte groups a
     }
 }
 
-test "bloodshot.crop: render_crop PNG matches full-frame still for 1x/2x scale and upscale and resets region" {
-    if std.os.target() is .Windows { return }
-    provide { std.sys.SystemFs, ui.WindowHost, Host } {
-        let (pid, nonce) = std.sys.Fs.temp_seed("bm-crop-3d")
-        let root = "target/bm-crop-3d-${pid}-${nonce}"
-        std.sys.Fs.make_dir_all(root)?
-        defer { let _ = try { std.sys.Fs.remove_tree(root)?; true } catch { std.sys.IoError { .. } => false } }
+priv fn cp_render_crop_check() needs { Host, ui.WindowHost, std.sys.Fs } fails { Error, std.sys.IoError } {
+    let (pid, nonce) = std.sys.Fs.temp_seed("bm-crop-3d")
+    let root = "target/bm-crop-3d-${pid}-${nonce}"
+    std.sys.Fs.make_dir_all(root)?
+    defer { let _ = try { std.sys.Fs.remove_tree(root)?; true } catch { std.sys.IoError { .. } => false } }
 
-        let blur = BlurConfig { mode: .Fixed { samples: SubSamples(1u8) }, kernel: .Box, dither: false }
-        for scale in [BackingScale.OneX, BackingScale.Retina2x] {
-            let sc = cp_make_scene(128u32, 96u32, scale, 4u32, 0u32)
-            let p_full = "$root/full.png"
-            let p_crop1 = "$root/crop1.png"
-            let p_crop2 = "$root/crop2.png"
-            let p_after = "$root/after.png"
-            let roi = CropSpec { x: 40, y: 28, w: 32, h: 24, t_ns: 0 }
+    let blur = BlurConfig { mode: .Fixed { samples: SubSamples(1u8) }, kernel: .Box, dither: false }
+    for scale in [BackingScale.OneX, BackingScale.Retina2x] {
+        let sc = cp_make_scene(128u32, 96u32, scale, 4u32, 0u32)
+        let p_full = "$root/full.png"
+        let p_crop1 = "$root/crop1.png"
+        let p_crop2 = "$root/crop2.png"
+        let p_after = "$root/after.png"
+        let roi = CropSpec { x: 40, y: 28, w: 32, h: 24, t_ns: 0 }
 
-            render_still(sc, sc.spec, 0u64, p_full.clone())?
-            render_crop(sc, sc.spec, roi, 1, p_crop1.clone(), blur)?
-            render_crop(sc, sc.spec, roi, 2, p_crop2.clone(), blur)?
-            render_still(sc, sc.spec, 0u64, p_after.clone())?
+        render_still(sc, sc.spec, 0u64, p_full.clone())?
+        render_crop(sc, sc.spec, roi, 1, p_crop1.clone(), blur)?
+        render_crop(sc, sc.spec, roi, 2, p_crop2.clone(), blur)?
+        render_still(sc, sc.spec, 0u64, p_after.clone())?
 
-            let img_full = decode_image_rgba(p_full)?
-            let img_c1 = decode_image_rgba(p_crop1)?
-            let img_c2 = decode_image_rgba(p_crop2)?
-            let img_after = decode_image_rgba(p_after)?
-            assert img_c1.width == 32u32 && img_c1.height == 24u32
-            assert img_c2.width == 64u32 && img_c2.height == 48u32
+        let img_full = decode_image_rgba(p_full)?
+        let img_c1 = decode_image_rgba(p_crop1)?
+        let img_c2 = decode_image_rgba(p_crop2)?
+        let img_after = decode_image_rgba(p_after)?
+        assert img_c1.width == 32u32 && img_c1.height == 24u32
+        assert img_c2.width == 64u32 && img_c2.height == 48u32
 
-            for y in 0..24u64 {
-                for x in 0..32u64 {
-                    let fo = ((28 + y) * 128 + (40 + x)) * 4
-                    let co = (y * 32 + x) * 4
-                    let uo = ((y * 2 + 1) * 64 + (x * 2 + 1)) * 4
-                    for c in 0..4u64 {
-                        assert img_c1.rgba[co + c] == img_full.rgba[fo + c]
-                        assert img_c2.rgba[uo + c] == img_full.rgba[fo + c]
-                    }
+        for y in 0..24u64 {
+            for x in 0..32u64 {
+                let fo = ((28 + y) * 128 + (40 + x)) * 4
+                let co = (y * 32 + x) * 4
+                let uo = ((y * 2 + 1) * 64 + (x * 2 + 1)) * 4
+                for c in 0..4u64 {
+                    assert img_c1.rgba[co + c] == img_full.rgba[fo + c]
+                    assert img_c2.rgba[uo + c] == img_full.rgba[fo + c]
                 }
             }
-            // Region must not leak into subsequent render_still.
-            assert img_after.rgba.len() == img_full.rgba.len()
-            for i in 0..img_full.rgba.len() {
-                assert img_after.rgba[i] == img_full.rgba[i]
+        }
+        // Region must not leak into subsequent render_still.
+        assert img_after.rgba.len() == img_full.rgba.len()
+        for i in 0..img_full.rgba.len() {
+            assert img_after.rgba[i] == img_full.rgba[i]
+        }
+    }
+}
+
+test "bloodshot.crop: render_crop PNG matches full-frame still for 1x/2x scale and upscale and resets region" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.SystemFs, ui.WindowHost, Host, std.sys.SystemStdio } {
+        try { cp_render_crop_check()? } catch {
+            Error { detail, .. } => {
+                assert detail.contains("ui_host") || detail.contains("WindowShell") ||
+                    detail.contains("no adapter") || detail.contains("canvas_arm_base")
+                std.sys.Stdio.eprintln("render_crop: skipping (no GPU window: $detail)")
             }
+            std.sys.IoError { .. } => fail err(ErrorKind.Host, "render_crop PNG temp files failed")
         }
     }
 }

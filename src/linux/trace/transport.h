@@ -181,6 +181,16 @@ static inline bool pt_clear_shadow(const World *w) {
   return w->glass && !w->dispersion && w->c[BS_CAM_DENOISE_PASSES]>0 && w->c[BS_CAM_HISTORY_COUNT]==0 &&
       w->c[BS_CAM_FIREFLY_LIMIT]>0 && w->c[BS_CAM_PHOTONS]==0 && w->c[BS_CAM_BOUNCES]>=4;
 }
+static inline bool pt_thin_clear_shadow(const World *w,const Material *m) {
+  return ((((uint32_t)m->origin.w&BS_DRAW_TRANSPARENT_SHADOWS_BIT)!=0u) ||
+          (pt_clear_shadow(w) && m->optic.z==0));
+}
+static inline void pt_thin_slab(V R,V T,V *r_slab,V *t_slab) {
+  V omR=rgb(1)-R;
+  V denom=vmax(rgb(1)-(R*R)*(T*T),rgb(1.e-6f));
+  *r_slab=R+(omR*omR*R)*(T*T)/denom;
+  *t_slab=(omR*omR)*T/denom;
+}
 static inline bool pt_on_face(const Object *o,V p) {
   V q=project(o->dual,p-o->open.o);
   return fabsf(q.x)<.5f && fabsf(q.y)<.5f;
