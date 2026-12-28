@@ -215,6 +215,8 @@ static __attribute__((always_inline)) inline void smooth_pixel(Filter *f,unsigne
 }
 static void smooth_row(void *ptr,unsigned y) {
   Filter *f=ptr;
+  Region roi=f->e->roi;
+  if (!pt_has_row(roi,y)) return;
   unsigned width=f->e->width;
   const Guide *g=f->e->guide+y*width;
   const float *c=f->e->world->c;
@@ -223,7 +225,7 @@ static void smooth_row(void *ptr,unsigned y) {
   float lr=c[BS_CAM_CLOSE_TAN_HALF_FOV]>0 ? .5f*(c[BS_CAM_LENS_RADIUS]+c[BS_CAM_CLOSE_LENS_RADIUS]) : c[BS_CAM_LENS_RADIUS];
   float pupil=(last_cov && slope>0 && !(f->e->control&Wide)) ? lr*f->e->height/(2*slope) : 0;
   float inv_focus=c[BS_CAM_CLOSE_TAN_HALF_FOV]>0 ? .5f*(1/c[BS_CAM_FOCUS]+1/c[BS_CAM_CLOSE_FOCUS]) : 1/c[BS_CAM_FOCUS];
-  for (unsigned x=0;x<width;x++) {
+  for (unsigned x=roi.x;x<roi.x+roi.w;x++) {
     if (g[x].id==UINT32_MAX-1) { smooth_pixel(f,y,x,true,1.f); continue; }
     if (pupil>0 && g[x].id!=UINT32_MAX) {
       float blur=smooth(.45f,2.4f,pupil*fabsf(1/hi(.0001f,g[x].z)-inv_focus));

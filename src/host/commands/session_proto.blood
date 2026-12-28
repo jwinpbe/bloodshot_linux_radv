@@ -13,6 +13,25 @@ priv struct SessionRenderRequest {
     priv object: Option<u64>
     priv pad: Option<u32>
     priv spp: Option<u32>
+    /// Promote a partial trace to `full` instead of leaving stale pixels outside it.
+    priv strict: bool = false
+}
+
+/// Wall-clock split of one `render`, in milliseconds.
+@derive(Copy)
+priv struct SessionPhases {
+    /// Shell, device and buffer setup; near zero once resident.
+    priv setup_ms: f64
+    priv eval_ms: f64
+    /// Path trace, print stage and readback.
+    priv trace_ms: f64
+    /// Splice, diff and file encode.
+    priv encode_ms: f64
+    priv elapsed_ms: f64
+}
+
+priv fn ms_between(from: u64, to: u64) -> f64 {
+    if to >= from { (to - from).to_f64() / 1_000_000.0 } else { 0.0 }
 }
 
 /// Converts resolved `BoundParam` entries into compact `NAME=VALUE` strings so repeated
@@ -159,7 +178,13 @@ priv fn parse_session_render(
         if s < 1 || s > SESSION_SPP_MAX { fail err(ErrorKind.Cli, "field 'spp' must be in 1..=$SESSION_SPP_MAX") }
         .Some(s.to_u32())
     } else { .None }
-    SessionRenderRequest { at, out: out.clone(), rect, object, pad, spp }
+    let strict = if json_object_lookup(keys, "strict") is .Some(si) {
+        let std.json.Value.Bool { value } = values[si] else {
+            fail err(ErrorKind.Cli, "field 'strict' must be a boolean")
+        }
+        value
+    } else { false }
+    SessionRenderRequest { at, out: out.clone(), rect, object, pad, spp, strict }
 }
 
 priv fn write_session_exr(spec: CanvasSpec, out_path: str) needs { std.sys.Fs, Host } fails { Error } {
@@ -178,7 +203,7 @@ priv fn format_session_render_reply(
     frame: u64,
     plan: RenderPlan,
     diff: ImageDiffReport,
-    elapsed_ms: f64,
+    phases: SessionPhases,
     out_path: str,
 ) {
     let total = diff.width.to_u64() * diff.height.to_u64()
@@ -203,7 +228,11 @@ priv fn format_session_render_reply(
     out.push_str(",\"mae\":${format_diff_num(diff.mae, 4u32)}")
     out.push_str(",\"rmse\":${format_diff_num(diff.rmse, 4u32)}")
     out.push_str(",\"max_diff\":${format_diff_num(diff.max_diff, 4u32)}")
-    out.push_str(",\"elapsed_ms\":${format_diff_num(elapsed_ms, 2u32)}")
+    out.push_str(",\"elapsed_ms\":${format_diff_num(phases.elapsed_ms, 2u32)}")
+    out.push_str(",\"setup_ms\":${format_diff_num(phases.setup_ms, 2u32)}")
+    out.push_str(",\"eval_ms\":${format_diff_num(phases.eval_ms, 2u32)}")
+    out.push_str(",\"trace_ms\":${format_diff_num(phases.trace_ms, 2u32)}")
+    out.push_str(",\"encode_ms\":${format_diff_num(phases.encode_ms, 2u32)}")
     out.push_str(",\"may_be_stale_outside\":$stale_s")
     out.push_str(",\"stale_reasons\":${std.json.encode(plan.stale_reasons)}")
     out.push_str(",\"out\":${std.json.encode(out_path)}}\n")

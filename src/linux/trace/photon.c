@@ -200,11 +200,15 @@ static void launch(void *ptr,unsigned group) {
   for (unsigned j=group*128;j<stop;j++)
     photon(f,j);
 }
+// The dispersive chroma exchange reads the gathered plate this far to either side.
+static unsigned chroma_reach(const Focus *f) { return f->dispersive ? 12 : 0; }
 static void guide(void *ptr,unsigned y) {
   Focus *f=ptr;
   Exposure *e=f->e;
+  Region roi=pt_grow(e->roi,chroma_reach(f)+5,e->width,e->height);
+  if (!pt_has_row(roi,y)) return;
   Lens l=pt_lens(e->world->c,.5f);
-  for (unsigned x=0;x<e->width;x++) {
+  for (unsigned x=roi.x;x<roi.x+roi.w;x++) {
     Ray r={l.eye,unit(axis_ray(l,x+.5f,y+.5f,e->width,e->height))};
     Hit h=pt_hit(e->world,r,.5f,Primary,0,FLT_MAX);
     V4 g={0,0,0,60000};
@@ -218,7 +222,9 @@ static void guide(void *ptr,unsigned y) {
 static void gather(void *ptr,unsigned y) {
   Focus *f=ptr;
   Exposure *e=f->e;
-  for (unsigned x=0;x<e->width;x++) {
+  Region roi=pt_grow(e->roi,chroma_reach(f)+(f->axis ? 0 : 5),e->width,e->height);
+  if (!pt_has_row(roi,y)) return;
+  for (unsigned x=roi.x;x<roi.x+roi.w;x++) {
     unsigned p=y*e->width+x;
     V4 g=f->geo[p];
     V sum=rgb(0);
@@ -252,8 +258,10 @@ static void gather(void *ptr,unsigned y) {
 static void chroma(void *ptr,unsigned y) {
   Focus *f=ptr;
   Exposure *e=f->e;
+  Region roi=pt_grow(e->roi,f->axis ? 0 : chroma_reach(f),e->width,e->height);
+  if (!pt_has_row(roi,y)) return;
   const V4 *src=f->axis ? f->horizontal : f->scratch;
-  for (unsigned x=0;x<e->width;x++) {
+  for (unsigned x=roi.x;x<roi.x+roi.w;x++) {
     unsigned p=y*e->width+x;
     V4 a=src[p];
     // Fade out at two arrivals per pixel (about 40 across the density

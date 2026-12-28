@@ -368,8 +368,7 @@ V pt_visibility(const World *w,V p,V d,float length,float time) {
 static V visibility_skipped(const World *w,V p,V d,float length,float time,float start,
                             unsigned ignore,uint32_t within,uint32_t seed,bool *skipped) {
   float end=endpoint(length);
-  bool clear_shadow=w->glass && !w->dispersion && w->c[BS_CAM_DENOISE_PASSES]>0 && w->c[BS_CAM_HISTORY_COUNT]==0 &&
-      w->c[BS_CAM_FIREFLY_LIMIT]>0 && w->c[BS_CAM_PHOTONS]==0 && w->c[BS_CAM_BOUNCES]>=4;
+  bool clear_shadow=pt_clear_shadow(w);
   const bool has_med=w->mediums!=NULL;
   PtMediumStack media={0};
   float seg_start=start;

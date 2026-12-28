@@ -1,0 +1,553 @@
+/// `--pick x,y` on the CPU reference tracer: each share is checked against the same pixel
+/// rendered with that light removed, through glass, on a miss, and when a table is refused.
+namespace bloodshot
+
+priv const PL_SIZE: u32 = 1025u32
+priv const PL_MID: u32 = 512u32
+
+priv fn pl_pick(g: Geometry3D, s: Scene3D, x: u32) -> PickReport needs { Host } fails { Error } {
+    let dists: [f32] = [1.0]
+    pick_scene3d_gpu(g, s, PL_SIZE, PL_SIZE, x, PL_MID, dists)?
+}
+
+/// One pixel of the ordinary renderer, alone inside its scissor.
+priv fn pl_render(g: Geometry3D, s: Scene3D, x: u32) -> f32 needs { Host } fails { Error } {
+    Host.pathtrace_region(x, PL_MID, 1u32, 1u32)
+    defer Host.pathtrace_region(0u32, 0u32, 0u32, 0u32)
+    let p = trace_size(g, s, PL_SIZE, PL_SIZE)?
+    let o = (PL_MID.to_u64() * PL_SIZE.to_u64() + x.to_u64()) * 4
+    pick_luma(p[o], p[o + 1], p[o + 2])
+}
+
+priv fn pl_draw_luma(r: PickReport, draw: u32) -> f32 {
+    for l in r.lights { if l.draw_index == draw { return l.luma } }
+    -1.0
+}
+
+priv fn pl_env_luma(r: PickReport) -> f32 { if r.env is .Some(e) { e.luma } else { -1.0 } }
+priv fn pl_indirect_luma(r: PickReport) -> f32 { if r.indirect is .Some(i) { i.luma } else { -1.0 } }
+
+priv fn pl_close(got: f32, want: f32, rel: f32) -> bool { std.f32.abs(got - want) <= rel * want + 1.0e-5 }
+
+/// Radiances of the five lamps over the lit floor; zero switches one off.
+@derive(Copy)
+priv struct PlFloor {
+    softbox: f32 = 6.0
+    point: f32 = 2.0
+    moon: f32 = 0.5
+    spot: f32 = 30.0
+    silk: f32 = 9.0
+}
+
+priv fn pl_floor(q: PlFloor, sky: f32, bounces: u32) -> (Geometry3D, Scene3D) {
+    let g = Geometry3D {}
+    let panel = g.add(Mesh3D.panel())
+    let s = Scene3D {}
+    s.begin(
+        Camera3D { eye: v3(0.0, 1.0, 3.0), target: v3(0.0, 0.0, 0.0), focus_distance: 3.16, fov_y_deg: 45.0 },
+        Trace3D { sample_key: .Some(3u64), spp: 1024u32, bounces, firefly_limit: 0.0, environment: v3(sky, sky, sky) },
+    )
+    s.instance(panel, Transform3D {}.pitch(-std.f32.PI * 0.5).scaled(4.0, 4.0, 1.0),
+        Material3D { albedo: v3(0.5, 0.4, 0.3), roughness: 0.35 })
+    s.softbox(panel, v3(-1.2, 1.6, 0.4), v3(0.6, 0.0, 0.0), v3(0.0, 0.0, 0.6), v3(q.softbox, q.softbox, q.softbox))
+    s.point_light(panel, PointLight3D { position: v3(0.8, 1.1, 0.5), intensity: v3(q.point, q.point * 0.6, 0.0), softening2: 1.0e-6 })
+    s.directional(panel, v3(0.3, -1.0, -0.4), 2.0, v3(q.moon * 0.5, q.moon * 0.7, q.moon))
+    s.spot(panel, Spot3D { center: v3(0.2, 2.0, -0.6), aim: v3(0.0, 0.0, 0.0), radiance: v3(q.spot, q.spot, q.spot) })
+    s.silk(panel, v3(1.4, 1.5, -0.9), v3(0.5, 0.0, 0.0), v3(0.0, 0.0, 0.5), v3(0.0, q.silk, q.silk))
+    (move g, move s)
+}
+
+test "bloodshot.pick.linux: each light's share is what the render loses without it" {
+    if std.os.target() is .MacOs { return }
+    provide { Host, std.sys.SystemStdio } {
+        let lit = PlFloor {}
+        let (g, s) = pl_floor(lit, 0.0, 1u32)
+        let rep = pl_pick(g, s, PL_MID)?
+        let full = pl_render(g, s, PL_MID)?
+        assert rep.hit && rep.instance_id is .Some(0u32) && rep.lights.len() == 5
+        assert pl_close(rep.total_luma ?? 0.0, full, 0.02)
+        assert pl_env_luma(rep) == 0.0 && pl_indirect_luma(rep) == 0.0
+        let without = [
+            PlFloor { softbox: 0.0, ..lit }, PlFloor { point: 0.0, ..lit }, PlFloor { moon: 0.0, ..lit }
+            PlFloor { spot: 0.0, ..lit }, PlFloor { silk: 0.0, ..lit }
+        ]
+        for i in 0..5u64 {
+            let draw = i.to_u32() + 1u32
+            let (gd, sd) = pl_floor(without[i], 0.0, 1u32)
+            let share = pl_draw_luma(rep, draw)
+            let lost = full - pl_render(gd, sd, PL_MID)?
+            std.sys.Stdio.eprintln("pick floor draw=$draw share=$share render_delta=$lost of $full")
+            assert share > 0.01 * full && std.f32.abs(share - lost) < 0.02 * full
+            // The dark lamp stays listed at zero and the others keep their shares exactly.
+            let dark = pl_pick(gd, sd, PL_MID)?
+            assert dark.lights.len() == 5 && pl_draw_luma(dark, draw) == 0.0
+            let drop = (rep.total_luma ?? 0.0) - (dark.total_luma ?? 0.0)
+            assert pl_close(drop, share, 0.03)
+        }
+        // A second bounce reaches the constant sky, which one bounce never does.
+        let (gs, ss) = pl_floor(lit, 0.2, 2u32)
+        let sky = pl_pick(gs, ss, PL_MID)?
+        let with_sky = pl_render(gs, ss, PL_MID)?
+        assert pl_env_luma(sky) > 0.01 && pl_close(sky.total_luma ?? 0.0, with_sky, 0.03)
+    }
+}
+
+/// An extinguished lamp in a dark room. `moon` and `cheat` are aimed along the mirror
+/// rays of two chimney pixels, one on each side.
+@derive(Copy)
+priv struct PlLantern {
+    moon_dir: V3 = V3 { x: 0.0, y: 1.0, z: 0.0 }
+    cheat_dir: V3 = V3 { x: 0.0, y: 1.0, z: 0.0 }
+    moon: f32 = 0.0
+    cheat: f32 = 0.0
+    sky: f32 = 0.0
+    key: u64 = 5
+}
+
+priv const PL_MOON_X: u32 = 452u32
+priv const PL_CHEAT_X: u32 = 572u32
+priv const PL_DARK: u32 = 1u32
+priv const PL_MOON: u32 = 2u32
+priv const PL_CHEAT: u32 = 3u32
+
+priv fn pl_lantern(q: PlLantern) -> (Geometry3D, Scene3D) {
+    let g = Geometry3D {}
+    let panel = g.add(Mesh3D.panel())
+    let tube = g.add(Mesh3D.cylinder(0.05, 0.4, 256, false))
+    let s = Scene3D {}
+    s.begin(
+        Camera3D { eye: v3(0.0, 0.0, 2.0), target: v3(0.0, 0.0, 0.0), focus_distance: 2.0, fov_y_deg: 20.0 },
+        Trace3D {
+            sample_key: .Some(q.key), spp: 1024u32, bounces: 6u32, firefly_limit: 0.0
+            environment: v3(q.sky, q.sky, q.sky)
+        },
+    )
+    s.instance(tube, Transform3D {}, Material3D {
+        albedo: v3(1.0, 1.0, 1.0), roughness: 0.0, ior: 1.5, transmission: 1.0, thin_thickness: 0.002
+    })
+    s.point_light(panel, PointLight3D { position: v3(0.0, 0.0, 0.0), intensity: v3(0.0, 0.0, 0.0), softening2: 1.0e-6 })
+    s.directional(panel, q.moon_dir.mul(-1.0), 8.0, v3(q.moon * 0.6, q.moon * 0.8, q.moon))
+    let z = q.cheat_dir.unit()
+    let u = v3(0.0, 1.0, 0.0).cross(z).unit()
+    s.studio_light(panel, z.mul(3.0), u.mul(0.9), z.cross(u).mul(0.9), v3(q.cheat, q.cheat * 0.5, q.cheat * 0.1))
+    (move g, move s)
+}
+
+priv fn pl_reflection(g: Geometry3D, s: Scene3D, x: u32) -> V3 needs { Host } fails { Error } {
+    let r = pl_pick(g, s, x)?
+    let .Some(d) = r.reflect_dir else { fail err(ErrorKind.Host, "chimney pixel $x missed") }
+    v3(d[0], d[1], d[2])
+}
+
+/// Smooth glass picks its bounces at random, so average independent renders.
+priv fn pl_lantern_render(q: PlLantern, x: u32) -> f32 needs { Host } fails { Error } {
+    let sum = 0.0f32
+    for key in 0..32u64 {
+        let (g, s) = pl_lantern(PlLantern { key, ..q })
+        sum += pl_render(g, s, x)?
+    }
+    sum / 32.0
+}
+
+test "bloodshot.pick.linux: an extinguished lamp's glass edge names moon, cheat light or sky" {
+    if std.os.target() is .MacOs { return }
+    provide { Host, std.sys.SystemStdio } {
+        let (ga, sa) = pl_lantern(PlLantern { moon_dir: v3(0.0, 1.0, 0.1), cheat_dir: v3(0.1, 0.1, 1.0), sky: 0.001 })
+        let night = PlLantern {
+            moon_dir: pl_reflection(ga, sa, PL_MOON_X)?, cheat_dir: pl_reflection(ga, sa, PL_CHEAT_X)?
+            moon: 0.02, cheat: 0.05, sky: 0.001
+        }
+        // The same two edges under a bright moon, then with the moon nearly set and the cheat left on.
+        for top in [PL_MOON, PL_CHEAT] {
+            let lit = if top == PL_MOON { night } else { PlLantern { moon: 0.0005, cheat: 0.5, ..night } }
+            let (g, s) = pl_lantern(lit)
+            for x in [PL_MOON_X, PL_CHEAT_X] {
+                let rep = pl_pick(g, s, x)?
+                let moon = pl_draw_luma(rep, PL_MOON)
+                let cheat = pl_draw_luma(rep, PL_CHEAT)
+                let full = pl_lantern_render(lit, x)?
+                let moon_lost = full - pl_lantern_render(PlLantern { moon: 0.0, ..lit }, x)?
+                let cheat_lost = full - pl_lantern_render(PlLantern { cheat: 0.0, ..lit }, x)?
+                std.sys.Stdio.eprintln("pick chimney x=$x moon=$moon/$moon_lost cheat=$cheat/$cheat_lost sky=${pl_env_luma(rep)} total=${rep.total_luma ?? 0.0}/$full")
+                assert rep.instance_id is .Some(0u32) && pl_draw_luma(rep, PL_DARK) == 0.0
+                assert rep.lights[0].draw_index == top && rep.lights[0].share_pct > 50.0
+                assert rep.lights[0].dominant == "specular"
+                // The outer wall mirrors one source; the far wall's concave image adds the other.
+                for l in rep.lights {
+                    let mirrored = l.draw_index == (if x == PL_MOON_X { PL_MOON } else { PL_CHEAT })
+                    assert l.in_reflection == mirrored
+                }
+                assert std.f32.abs(moon - moon_lost) < 0.05 * full && std.f32.abs(cheat - cheat_lost) < 0.05 * full
+                assert pl_close(rep.total_luma ?? 0.0, full, 0.05)
+            }
+        }
+        // Face-on, neither source is in the glass: whatever glows there is sky.
+        let (g, s) = pl_lantern(night)
+        let mid = pl_pick(g, s, PL_MID)?
+        assert mid.hit && pl_draw_luma(mid, PL_MOON) == 0.0 && pl_draw_luma(mid, PL_CHEAT) == 0.0
+        assert pl_close(pl_env_luma(mid), 0.001, 0.02) && pl_close(mid.total_luma ?? 0.0, 0.001, 0.02)
+        // Every source out: a valid hit with nothing to blame.
+        let (gd, sd) = pl_lantern(PlLantern { moon: 0.0, cheat: 0.0, sky: 0.0, ..night })
+        let dead = pl_pick(gd, sd, PL_MOON_X)?
+        assert dead.hit && (dead.total_luma ?? -1.0) == 0.0
+    }
+}
+
+/// One lit floor per `kind`, seen through or reflected in the transport path it names.
+priv fn pl_path_scene(kind: str, key: u64) -> (Geometry3D, Scene3D) {
+    let g = Geometry3D {}
+    let panel = g.add(Mesh3D.panel())
+    let ball = g.add(Mesh3D.sphere(0.4, 4))
+    let s = Scene3D {}
+    let glassy = kind == "clear shadow" || kind == "tinted shadow" || kind == "pane"
+    s.begin(
+        Camera3D { eye: v3(0.0, 1.0, 3.0), target: v3(0.0, 0.0, 0.0), focus_distance: 3.16, fov_y_deg: 45.0 },
+        Trace3D {
+            sample_key: .Some(key), spp: 1024u32, bounces: if glassy { 6u32 } else { 2u32 }
+            denoise_passes: if kind == "clear shadow" { 1u32 } else { 0u32 }
+            firefly_limit: if kind == "clear shadow" { 1000.0 } else { 0.0 }
+            exposure: 1.5, environment: v3(0.05, 0.05, 0.08)
+            hdri: Environment3D { studio: kind == "dome" }
+            air: Air3D { sigma_a: if kind == "air" { 0.2 } else { 0.0 } }
+        },
+    )
+    let floor = Material3D { albedo: v3(0.6, 0.5, 0.4), roughness: 0.4 }
+    s.instance(panel, Transform3D {}.pitch(-std.f32.PI * 0.5).scaled(4.0, 4.0, 1.0), match kind {
+        "coat" => Material3D { clearcoat: 1.0, coat_roughness: 0.15, ..floor }
+        "wet" => Material3D { wetness: 1.0, ..floor }
+        "metal" => Material3D { metallic: 1.0, roughness: 0.1, ..floor }
+        _ => floor
+    })
+    s.softbox(panel, v3(0.0, 1.6, -1.2), v3(1.2, 0.0, 0.0), v3(0.0, 0.8, 0.6), v3(4.0, 3.0, 2.0))
+    s.directional(panel, v3(0.6, -1.0, 0.2), 1.0, v3(0.5, 0.6, 1.0))
+    if kind == "bounce" {
+        s.instance(ball, Transform3D.at(v3(0.7, 0.4, -0.3)), Material3D { albedo: v3(0.9, 0.2, 0.2), roughness: 0.9 })
+        s.instance(ball, Transform3D.at(v3(-0.8, 0.4, -0.2)), Material3D { emission: v3(0.2, 0.9, 0.2) })
+    }
+    // A slab large enough to cover the eye ray and the shadow rays of the pixel.
+    let slab = Transform3D.at(v3(0.0, 0.4, 0.0)).pitch(-std.f32.PI * 0.5).scaled(8.0, 8.0, 1.0)
+    if kind == "clear shadow" || kind == "tinted shadow" {
+        s.instance(panel, slab, Material3D {
+            albedo: v3(1.0, 1.0, 1.0), roughness: 0.0, ior: 1.5, transmission: 1.0, sigma_a: v3(0.0, 20.0, 40.0)
+            thin_thickness: 0.01, transparent_shadows: kind == "tinted shadow"
+        })
+    }
+    if kind == "pane" {
+        s.pane(panel, Pane3D { center: slab.origin, u: v3(8.0, 0.0, 0.0), v: v3(0.0, 0.0, 8.0), thickness: 0.01, ior: 1.5 })
+    }
+    (move g, move s)
+}
+
+test "bloodshot.pick.linux: shares add up to the rendered pixel through glass, coat, water, dome and bounces" {
+    if std.os.target() is .MacOs { return }
+    provide { Host, std.sys.SystemStdio } {
+        for kind in ["plain", "dome", "coat", "wet", "metal", "air", "bounce", "clear shadow", "tinted shadow", "pane"] {
+            let (g, s) = pl_path_scene(kind, 0)
+            let got = pl_pick(g, s, PL_MID)?.total_luma ?? 0.0
+            let want = 0.0f32
+            for key in 0..16u64 {
+                let (gk, sk) = pl_path_scene(kind, key)
+                want += pl_render(gk, sk, PL_MID)? / 16.0
+            }
+            std.sys.Stdio.eprintln("pick path $kind: total=$got rendered=$want")
+            assert want > 0.0 && pl_close(got, want, 0.035)
+        }
+    }
+}
+
+/// Two wide suns, a softbox and a studio dome over a glossy floor; zero switches a source off.
+priv fn pl_suns(east: f32, west: f32, box: f32, dome: bool, key: u64) -> (Geometry3D, Scene3D) {
+    let g = Geometry3D {}
+    let panel = g.add(Mesh3D.panel())
+    let s = Scene3D {}
+    s.begin(
+        Camera3D { eye: v3(0.0, 1.0, 3.0), target: v3(0.0, 0.0, 0.0), focus_distance: 3.16, fov_y_deg: 45.0 },
+        Trace3D { sample_key: .Some(key), spp: 1024u32, bounces: 2u32, firefly_limit: 0.0, hdri: Environment3D { studio: dome } },
+    )
+    s.instance(panel, Transform3D {}.pitch(-std.f32.PI * 0.5).scaled(4.0, 4.0, 1.0),
+        Material3D { albedo: v3(0.6, 0.5, 0.4), roughness: 0.3 })
+    s.directional(panel, v3(0.1, -0.4, 1.0), 20.0, v3(east, east * 0.9, east * 0.7))
+    s.directional(panel, v3(-0.7, -1.0, 0.3), 12.0, v3(west * 0.6, west * 0.8, west))
+    s.softbox(panel, v3(0.0, 1.6, -1.2), v3(1.0, 0.0, 0.0), v3(0.0, 0.6, 0.45), v3(box, box, box))
+    (move g, move s)
+}
+
+priv fn pl_suns_render(east: f32, west: f32, box: f32, dome: bool) -> f32 needs { Host } fails { Error } {
+    let sum = 0.0f32
+    for key in 0..8u64 {
+        let (g, s) = pl_suns(east, west, box, dome, key)
+        sum += pl_render(g, s, PL_MID)?
+    }
+    sum / 8.0
+}
+
+test "bloodshot.pick.linux: two suns, a softbox and a dome keep their shares under the light tree" {
+    if std.os.target() is .MacOs { return }
+    provide { Host, std.sys.SystemStdio, std.sys.SystemEnv, std.sys.SystemProcess } {
+        // The tracer reads the switch from its environment, so a child runs with the tree forced on.
+        if (std.sys.Env.var("BLOODSHOT_LIGHT_TREE") ?? "") != "1" {
+            let cmd = std.sys.command("/usr/bin/env")
+            cmd.args = ["BLOODSHOT_LIGHT_TREE=1", std.sys.Process.self_path()?]
+            let i = 0u64
+            while std.sys.Env.arg(i) is .Some(a) { cmd.args.push(a); i += 1 }
+            let out = std.sys.Process.run_status(cmd)?
+            if !(out.status is std.sys.Exit.Code { code: 0u8 }) {
+                fail err(ErrorKind.Host, "light tree pick failed: ${out.stdout} ${out.stderr}")
+            }
+            return
+        }
+        let (g, s) = pl_suns(2.0, 1.5, 3.0, true, 0)
+        let rep = pl_pick(g, s, PL_MID)?
+        let full = pl_suns_render(2.0, 1.5, 3.0, true)?
+        let lost = [
+            full - pl_suns_render(0.0, 1.5, 3.0, true)?, full - pl_suns_render(2.0, 0.0, 3.0, true)?
+            full - pl_suns_render(2.0, 1.5, 0.0, true)?
+        ]
+        assert rep.lights.len() == 3 && pl_close(rep.total_luma ?? 0.0, full, 0.03)
+        for i in 0..3u64 {
+            let share = pl_draw_luma(rep, i.to_u32() + 1u32)
+            std.sys.Stdio.eprintln("pick tree draw=${i + 1} share=$share render_delta=${lost[i]} of $full")
+            assert share > 0.02 * full && std.f32.abs(share - lost[i]) < 0.03 * full
+        }
+        let sky = full - pl_suns_render(2.0, 1.5, 3.0, false)?
+        std.sys.Stdio.eprintln("pick tree dome share=${pl_env_luma(rep)} render_delta=$sky")
+        assert sky > 0.02 * full && std.f32.abs(pl_env_luma(rep) - sky) < 0.03 * full
+    }
+}
+
+/// A broad, close softbox that skips group 7, with a black casing of `group` in front of it. Group 0 is no casing.
+priv fn pl_casing(group: u8, key: u64) -> (Geometry3D, Scene3D) {
+    let g = Geometry3D {}
+    let panel = g.add(Mesh3D.panel())
+    let s = Scene3D {}
+    s.begin(
+        Camera3D { eye: v3(0.0, 1.0, 3.0), target: v3(0.0, 0.0, 0.0), focus_distance: 3.16, fov_y_deg: 45.0 },
+        Trace3D { sample_key: .Some(key), spp: 1024u32, bounces: 2u32, firefly_limit: 0.0 },
+    )
+    s.instance(panel, Transform3D {}.pitch(-std.f32.PI * 0.5).scaled(4.0, 4.0, 1.0),
+        Material3D { albedo: v3(0.6, 0.5, 0.4), roughness: 0.3 })
+    s.softbox(panel, v3(0.0, 1.0, -1.0), v3(1.2, 0.0, 0.0), v3(0.0, 0.8, 0.8), v3(3.0, 3.0, 3.0))
+    s.set_light_ignore(7u8)
+    if group > 0u8 {
+    s.instance(panel, Transform3D.at(v3(0.0, 0.5, -0.5)).pitch(std.f32.PI * 0.25).scaled(3.0, 3.0, 1.0),
+        Material3D { albedo: v3(0.0, 0.0, 0.0), shadow_group: group })
+    }
+    (move g, move s)
+}
+
+test "bloodshot.pick.linux: a lamp behind the casing it ignores keeps its full share" {
+    if std.os.target() is .MacOs { return }
+    provide { Host, std.sys.SystemStdio } {
+        let (g, s) = pl_casing(7u8, 0)
+        let rep = pl_pick(g, s, PL_MID)?
+        let full = 0.0f32
+        for key in 0..8u64 {
+            let (gk, sk) = pl_casing(7u8, key)
+            full += pl_render(gk, sk, PL_MID)? / 8.0
+        }
+        std.sys.Stdio.eprintln("pick casing share=${pl_draw_luma(rep, 1u32)} rendered=$full")
+        assert rep.instance_id is .Some(0u32) && full > 0.01
+        assert pl_close(pl_draw_luma(rep, 1u32), full, 0.02)
+        let (gb, sb) = pl_casing(8u8, 0)
+        let blocked = pl_draw_luma(pl_pick(gb, sb, PL_MID)?, 1u32)
+        assert blocked < full * 0.02
+    }
+}
+
+priv struct PlRaw {
+    ok: bool
+    out: Vec<f32>
+}
+
+priv fn pl_raw(g: Geometry3D, s: Scene3D, exts: [u32], ext_of_draw: [u32], y: u32) -> PlRaw needs { Host } {
+    let buf = std.buf.filled<f32>(PICK_TOTAL_FLOATS, 7.0)
+    let out = std.buf.slice_mut<f32>(mut buf, 0, PICK_TOTAL_FLOATS)
+    let tail: [f32] = []
+    let ok = Host.pathtrace_pick(g.vertices, g.indices, g.spans, g.maps, s.params, 0u32, tail, exts, ext_of_draw,
+        PL_SIZE, PL_SIZE, PL_MID, y, mut out) != 0
+    PlRaw { ok, out: out.to_vec() }
+}
+
+test "bloodshot.pick.linux: a missed ray reports a clean miss with the view and exposure" {
+    if std.os.target() is .MacOs { return }
+    provide { Host } {
+        let (g, s) = pl_floor(PlFloor {}, 0.2, 2u32)
+        let raw = pl_raw(g, s, [], [], 0u32)
+        assert raw.ok && raw.out[0] == 0.0 && std.f32.to_bits(raw.out[34]) == 0xFFFF_FFFFu32
+        // Slot 34 holds the "no reflection" id bits; every other word of a miss is a finite number.
+        for i in 0..raw.out.len() { assert i == 34 || std.f32.is_finite(raw.out[i]) }
+        for i in PICK_HEADER_FLOATS..raw.out.len() { assert raw.out[i] == 0.0 }
+        assert raw.out[30] == 1.0 && raw.out[31] == 3.0 && raw.out[47] == 1.0
+        let dists: [f32] = [1.0]
+        let rep = pick_scene3d_gpu(g, s, PL_SIZE, PL_SIZE, PL_MID, 0u32, dists)?
+        assert !rep.hit && rep.lights.is_empty() && pick_report_text(rep).contains("MISS")
+        let js = std.json.encode(rep)
+        let _ = std.json.decode<std.json.Value>(js)?
+        assert !js.contains("nan") && !js.contains("inf")
+    }
+}
+
+priv fn pl_reason(g: Geometry3D, s: Scene3D) -> str needs { Host } {
+    try { let _ = pl_pick(g, s, PL_MID)?; "" } catch { Error { detail, .. } => detail.clone() }
+}
+
+priv const PL_EXT: [str; 9] = [
+    "matte", "ao", "decal ao", "coat mask", "weave", "clear mask", "ior mask", "thin mask", "solid masks"
+]
+
+/// A lit floor in the feature `kind` names, or a slab of it over the floor.
+priv fn pl_ext_scene(kind: str, on: bool, key: u64) -> (Geometry3D, Scene3D) fails { Error } {
+    let g = Geometry3D {}
+    let panel = g.add(Mesh3D.panel())
+    let ball = g.add(Mesh3D.sphere(0.4, 4))
+    let grey = g.image(1u32, 1u32, [128u8, 128u8, 128u8, 255u8])?
+    let s = Scene3D {}
+    let slab = kind == "clear mask" || kind == "ior mask" || kind == "thin mask"
+    // The softbox alone lights glass: the probe rarely finds a sun or a second bounce of sky behind it.
+    let glassy = slab || kind == "solid masks"
+    s.begin(
+        Camera3D { eye: v3(0.0, 1.0, 3.0), target: v3(0.0, 0.0, 0.0), focus_distance: 3.16, fov_y_deg: 45.0 },
+        Trace3D {
+            sample_key: .Some(key), spp: 1024u32, bounces: if glassy { 6u32 } else { 2u32 }, firefly_limit: 0.0
+            environment: if glassy { v3(0.0, 0.0, 0.0) } else { v3(0.3, 0.3, 0.4) }
+        },
+    )
+    let floor = Material3D { albedo: v3(0.6, 0.5, 0.4), roughness: 0.4 }
+    s.instance(panel, Transform3D {}.pitch(-std.f32.PI * 0.5).scaled(4.0, 4.0, 1.0), match kind {
+        "matte" => Material3D { matte_group: if on { 2u8 } else { 0u8 }, ..floor }
+        "ao" => Material3D { metallic: 0.5, weather: Weathering { ao_strength: if on { 1.0 } else { 0.0 }, ao_radius: 1.5 }, ..floor }
+        "decal ao" => Material3D {
+            albedo_map: grey, print_mix: 0.4, print_color: v3(0.8, 0.6, 0.4)
+            weather: Weathering { ao_strength: if on { 1.0 } else { 0.0 }, ao_radius: 1.5 }, ..floor
+        }
+        "coat mask" => Material3D {
+            clearcoat: 1.0, coat_roughness: 0.1
+            masks: if on { MaterialMasks3D { clearcoat: grey.r() } } else { MaterialMasks3D {} }, ..floor
+        }
+        "weave" => Material3D {
+            roughness: 0.15
+            weave: if on { Weave { warp: grey.r(), weft_tint: v3(0.2, 0.3, 1.0), weft_roughness: 0.7 } } else { Weave {} }, ..floor
+        }
+        _ => floor
+    })
+    s.softbox(panel, v3(0.0, 1.6, -1.2), v3(1.2, 0.0, 0.0), v3(0.0, 0.8, 0.6), v3(4.0, 3.0, 2.0))
+    if !glassy { s.directional(panel, v3(0.6, -1.0, 0.2), 1.0, v3(0.5, 0.6, 1.0)) }
+    if kind == "solid masks" {
+        s.instance(ball, Transform3D.at(v3(0.0, 0.41, 0.6)), Material3D {
+            albedo: v3(0.8, 0.2, 0.2), roughness: 0.6, ior: 1.8, transmission: 1.0
+            masks: if on { MaterialMasks3D { transmission: grey.r(), ior: grey.r().invert() } } else { MaterialMasks3D {} }
+        })
+    }
+    if kind == "ao" || kind == "decal ao" {
+        s.instance(ball, Transform3D.at(v3(0.3, 0.4, -0.3)), Material3D { albedo: v3(0.2, 0.2, 0.2), roughness: 0.9 })
+    }
+    if slab {
+        let glass = Material3D { albedo: v3(0.8, 0.2, 0.2), roughness: 0.6, ior: 2.4, transmission: 1.0, transparent_shadows: true }
+        let thick = Transform3D.at(v3(0.0, 0.5, 0.0)).pitch(-std.f32.PI * 0.5).scaled(8.0, 8.0, 1.0)
+        s.instance(panel, thick, match kind {
+            "clear mask" => Material3D { thin_thickness: 0.01, masks: if on { MaterialMasks3D { transmission: grey.r() } } else { MaterialMasks3D {} }, ..glass }
+            "ior mask" => Material3D { thin_thickness: 0.01, masks: if on { MaterialMasks3D { ior: grey.r() } } else { MaterialMasks3D {} }, ..glass }
+            _ => Material3D { thin_thickness: 0.01, masks: if on { MaterialMasks3D { specular_weight: grey.r() } } else { MaterialMasks3D {} }, ..glass }
+        })
+    }
+    (move g, move s)
+}
+
+test "bloodshot.pick.linux: crevice AO and masks move the shares as they move the rendered pixel" {
+    if std.os.target() is .MacOs { return }
+    provide { Host, std.sys.SystemStdio } {
+        for kind in PL_EXT {
+            let (g, s) = pl_ext_scene(kind, true, 0)?
+            let (gp, sp) = pl_ext_scene(kind, false, 0)?
+            let got = pl_pick(g, s, PL_MID)?.total_luma ?? 0.0
+            let plain = pl_pick(gp, sp, PL_MID)?.total_luma ?? 0.0
+            let want = 0.0f32
+            for key in 0..16u64 {
+                let (gk, sk) = pl_ext_scene(kind, true, key)?
+                want += pl_render(gk, sk, PL_MID)? / 16.0
+            }
+            std.sys.Stdio.eprintln("pick ext $kind: total=$got rendered=$want without=$plain")
+            assert want > 0.0 && pl_close(got, want, 0.035)
+            // Without the feature the pixel differs, so a probe that ignored it would fail above.
+            if kind == "matte" { assert got == plain } else { assert !pl_close(plain, want, 0.05) }
+        }
+    }
+}
+
+test "bloodshot.pick.linux: tables the CPU cannot shade are refused by name" {
+    if std.os.target() is .MacOs { return }
+    provide { Host } {
+        let (g, s) = pl_floor(PlFloor {}, 0.0, 1u32)
+        assert pl_reason(g, s) == ""
+        let draws = Vec.filled<u32>(6, 0u32)
+        assert pl_raw(g, s, [], draws, PL_MID).ok
+        let ext = Vec.filled<u32>(MAT_EXT_WORDS, 0u32)
+        draws[0] = 1u32
+        assert pl_raw(g, s, ext, draws, PL_MID).ok
+        ext[24] = 1u32
+        assert !pl_raw(g, s, ext, draws, PL_MID).ok
+        assert host_err_text(HostErrorChannel.Canvas, "none").contains("medium_id out of range")
+
+        let ball = MeshId { index: 0u32 }
+        let glass = Material3D { ior: 1.5, transmission: 1.0 }
+        for (mat, why) in [
+            (Material3D { dielectric_priority: 2u8, ..glass.clone() }, "dielectric_priority")
+            (Material3D { transmission_roughness: 0.3, ..glass.clone() }, "transmission_roughness")
+        ] {
+            let (gx, sx) = pl_floor(PlFloor {}, 0.0, 1u32)
+            sx.instance(ball, Transform3D {}, mat)
+            assert pl_reason(gx, sx).contains(why)
+        }
+        // The CPU tracer rounds this little roughness down to smooth.
+        let (gt, st) = pl_floor(PlFloor {}, 0.0, 1u32)
+        st.instance(ball, Transform3D.at(v3(0.0, -9.0, 0.0)), Material3D { transmission_roughness: 0.005, ..glass })
+        assert pl_reason(gt, st) == ""
+        let (gm, sm) = pl_floor(PlFloor {}, 0.0, 1u32)
+        for _ in 0..MEDIUM_WORDS { sm.mat_exts.mediums.push(0u32) }
+        assert pl_reason(gm, sm).contains("Medium3D")
+        let (gh, sh) = pl_floor(PlFloor {}, 0.0, 1u32)
+        sh.instance(ball, Transform3D.at(v3(0.0, -9.0, 0.0)), Material3D { holdout: true })
+        assert pl_reason(gh, sh).contains("holdout")
+        let (gr, sr) = pl_floor(PlFloor {}, 0.0, 1u32)
+        sr.pass_reveal = PassReveal3D { mode: .Clay, radius: 1.0 }
+        assert pl_reason(gr, sr).contains("pass_reveal")
+        let (gc, sc) = pl_floor(PlFloor {}, 0.0, 1u32)
+        let cloud = SphereCloud3D {}
+        cloud.push(v3(0.0, 0.0, 0.0), 0.2)
+        sc.sphere_cloud(cloud, Transform3D {}, Material3D {})
+        assert pl_reason(gc, sc).contains("SphereCloud3D")
+    }
+}
+
+test "bloodshot.pick.linux: a refused pick leaves no material table for the next frame" {
+    if std.os.target() is .MacOs { return }
+    provide { Host } {
+        let (g, s) = pl_ext_scene("ao", true, 0)?
+        let (gp, sp) = pl_ext_scene("ao", false, 0)?
+        let bare = pl_render(gp, sp, PL_MID)?
+        assert pl_render(g, s, PL_MID)? != bare
+        let word = s.params[CAM_WORDS + INST_MESH]
+        s.params[CAM_WORDS + INST_MESH] = 9999.0
+        assert !pl_raw(g, s, s.mat_exts.data, s.mat_exts.ext_of_draw, PL_MID).ok
+        s.params[CAM_WORDS + INST_MESH] = word
+        assert std.f32.to_bits(pl_render(gp, sp, PL_MID)?) == std.f32.to_bits(bare)
+    }
+}
+
+test "bloodshot.pick.linux: --pick --json reports the film's lit pixel from the command line" {
+    if std.os.target() is .MacOs { return }
+    provide {
+        std.sys.Stdio.Capture, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, ui.WindowHost, Host, TextHost
+    } {
+        let film = cp_make_scene(128u32, 96u32, .OneX, 1u32, 0u32)
+        let .Ok(json) = parse_request(["--pick", "64,60", "--at", "f0", "--json"]) else { assert false; return }
+        assert run_scene_cli(film, json) == 0u8
+        let doc = std.json.decode<std.json.Value>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert mj_as_num(doc.get("total_luma")?)? > 0.0
+        assert mj_as_num(doc.get("lights")?.at(0)?.get("draw_index")?)? == 2.0
+        std.sys.Stdio.Capture.clear_stdout()
+        let .Ok(text) = parse_request(["--pick", "64,60"]) else { assert false; return }
+        assert run_scene_cli(film, text) == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("(draw 2, softbox)")
+    }
+}

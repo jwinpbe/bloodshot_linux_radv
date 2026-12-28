@@ -238,9 +238,9 @@ pub extern service Host {
     fn pathtrace_control(vertices: [f32], indices: [u32], spans: [u32], maps: [u32], params: [f32],
                          w: u32, h: u32, control: u32, mut rgba: [f32]) -> u64 = "bloodshot_pathtrace_control"
     fn pathtrace_chart(params: [f32], mut results: [f32]) -> u64 = "bloodshot_pathtrace_chart"
-    /// Restrict MetalRT path tracing to physical-pixel ROI `(x, y, w, h)` (0 width/height clears).
+    /// Restrict path tracing to physical-pixel ROI `(x, y, w, h)` (0 width/height clears).
     fn pathtrace_region(x: u32, y: u32, w: u32, h: u32) = "bloodshot_pathtrace_region"
-    /// Single-pixel MetalRT hit, reflection ray, and per-light attribution probe.
+    /// Single-pixel hit, reflection ray, and per-light attribution probe.
     fn pathtrace_pick(vertices: [f32], indices: [u32], spans: [u32], maps: [u32], params: [f32],
                       patch_mesh: u32, patch_tail: [f32],
                       mat_exts: [u32], ext_of_draw: [u32],

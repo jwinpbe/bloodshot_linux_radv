@@ -1,4 +1,5 @@
 #pragma once
+#include "region.h"
 #include "sampling.h"
 
 typedef struct {
@@ -94,6 +95,7 @@ typedef struct {
 } PtMedia;
 typedef struct {
   unsigned width,height,control;
+  Region roi;
   World *world;
   Lens lens;
   const float *backdrop;
@@ -148,6 +150,40 @@ static inline float fresnel(float ci,float eta,float *ct) {
   *ct=sqrtf(sat(1-eta*eta*(1-ci*ci)));
   if (*ct<=0) return 1;
   return .5f*(sq((eta*ci-*ct)/(eta*ci+*ct))+sq((eta*(*ct)-ci)/(eta*(*ct)+ci)));
+}
+static inline V pt_valid_reflection(V ng,V v,V n) {
+  V r=2*dot(v,n)*n-v;
+  float rng=dot(r,ng),vng=hi(0,dot(v,ng)),thresh=lo(.08f,vng);
+  if (rng>=thresh) return n;
+  V proj=r-ng*rng;
+  float plen=sqrtf(dot(proj,proj));
+  V rn=plen>1.e-6f ? proj*(sqrtf(hi(0,1-thresh*thresh))/plen)+ng*thresh : ng;
+  V h=v+rn;
+  return dot(h,h)>1.e-8f ? unit(h) : ng;
+}
+static inline void pt_face_view(const Material *m,Surface *s,V view) {
+  if (m->medium.w>1 || s->strand.y!=0) return;
+  s->frame.z=pt_valid_reflection(s->geometric,view,s->frame.z);
+  V tx=s->frame.x-s->frame.z*dot(s->frame.x,s->frame.z);
+  s->frame.x=dot(tx,tx)>1.e-16f ? unit(tx) : basis(s->frame.z).x;
+  V b=cross(s->frame.z,s->frame.x);
+  s->frame.y=dot(b,s->frame.y)<0 ? -b : b;
+  if (m->scatter.w) {
+    s->coat_frame.z=pt_valid_reflection(s->geometric,view,s->coat_frame.z);
+    V ctx=s->coat_frame.x-s->coat_frame.z*dot(s->coat_frame.x,s->coat_frame.z);
+    s->coat_frame.x=dot(ctx,ctx)>1.e-16f ? unit(ctx) : basis(s->coat_frame.z).x;
+    V cb=cross(s->coat_frame.z,s->coat_frame.x);
+    s->coat_frame.y=dot(cb,s->coat_frame.y)<0 ? -cb : cb;
+  } else s->coat_frame=s->frame;
+}
+// Smooth glass that shadow rays cross straight, so next-event estimation counts it.
+static inline bool pt_clear_shadow(const World *w) {
+  return w->glass && !w->dispersion && w->c[BS_CAM_DENOISE_PASSES]>0 && w->c[BS_CAM_HISTORY_COUNT]==0 &&
+      w->c[BS_CAM_FIREFLY_LIMIT]>0 && w->c[BS_CAM_PHOTONS]==0 && w->c[BS_CAM_BOUNCES]>=4;
+}
+static inline bool pt_on_face(const Object *o,V p) {
+  V q=project(o->dual,p-o->open.o);
+  return fabsf(q.x)<.5f && fabsf(q.y)<.5f;
 }
 #pragma GCC visibility push(hidden)
 void pt_specialize(World *w);

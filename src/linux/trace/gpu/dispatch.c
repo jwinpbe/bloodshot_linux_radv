@@ -78,7 +78,7 @@ enum : uint64_t {
   EnvOn=1u<<22, AnisoOn=1u<<23, DiffuseRoughOn=1u<<24, CoatTintOn=1u<<25, BackTransOn=1u<<26, MistOn=1u<<27,
   ContactOn=1u<<28, Paged=1u<<29, FireOn=1u<<30, MediaOn=1u<<31, SphereOn=1ull<<32
 };
-enum { Cache=12 };
+enum { Cache=12, Widest=64 };
 typedef struct {
   uint64_t used;
   uint64_t key;
@@ -310,7 +310,9 @@ static const char *trace(Compute *g,TraceBuffers *b,uint64_t key,Exposure *e,con
   SharedCache *sc=cache_get(g->epoch);
   Kernels *psos=sc ? compile(g,sc,key,c[BS_CAM_DI_CANDIDATES] && (e->world->light_count || e->world->dome),passes>0) : NULL;
   if (!psos) return "cannot initialize wgpu tracer";
-  Batch packet={.width=e->width,.height=e->height,.mode=e->control,.panes=e->world->panes,.baked=next_generation()};
+  Region roi=e->roi;
+  Batch packet={.width=e->width,.height=e->height,.mode=e->control,.panes=e->world->panes,
+                .baked=next_generation(),.left=roi.x,.columns=roi.w};
   bs_push(g);
   const char *err=pt_pack(g,b,e->world,layout,&packet);
   if (!bs_pop(g)) {
@@ -333,8 +335,14 @@ static const char *trace(Compute *g,TraceBuffers *b,uint64_t key,Exposure *e,con
   unsigned max_rows=0,max_group=0;
   pt_tile_budget(e->width,layout->rows,integrated,&max_rows,&max_group);
   if (strip) max_rows=layout->rows;
+  // A small crop holds fewer pixels than an integrated 64k-pixel tile; scale
+  // max_group proportionally up to Widest while leaving full-frame caps intact.
+  if (integrated && max_rows && roi.w && (size_t)roi.w*max_rows<65536) {
+    size_t scaled=(size_t)max_group*(65536/((size_t)roi.w*max_rows));
+    max_group=scaled>Widest ? Widest : (unsigned)scaled;
+  }
   PtBatchPacer pacer;
-  pt_pacer_init(&pacer,e->width,max_rows,count && count<max_group ? count : max_group,g->software);
+  pt_pacer_init(&pacer,roi.w,max_rows,count && count<max_group ? count : max_group,g->software);
   if (strip) { pacer.rows=max_rows; pacer.min_rows=max_rows; pacer.max_rows=max_rows; }
   if (fixed) { pacer.rows=max_rows; pacer.adaptive=false; }
   // Reserve a full interior tile including both halos before writing the
@@ -391,34 +399,36 @@ static const char *trace(Compute *g,TraceBuffers *b,uint64_t key,Exposure *e,con
                   {b->vertices.buffer,0},{b->atlas.buffer,0},{sc->tables,0},{b->result,0},{b->aux,0}};
   // Prepasses don't bind the path output (binding 7).
   unsigned input_mask=mask&~(1u<<7);
-  for (unsigned y=0;y<e->height;) {
+  for (unsigned y=roi.y;y<roi.y+roi.h;) {
     packet.generation=next_generation();
-    packet.rows=pt_pacer_begin_strip(&pacer,e->height-y);
+    packet.rows=pt_pacer_begin_strip(&pacer,roi.y+roi.h-y);
     packet.origin=y;
     if (pt_tile(e,&packet)>full) { err="invalid wgpu reservoir halo"; break; }
-    size_t size=(size_t)e->width*packet.rows;
+    size_t size=(size_t)roi.w*packet.rows;
     size_t offset=(size_t)y*e->width;
     bs_push(g);
     if (e->backdrop) {
       wgpuQueueWriteBuffer(g->queue,b->aux.handle,(size_t)packet.backdrop*sizeof(V4),e->backdrop+4ull*offset,
-                           size*sizeof(V4));
+                           (size_t)packet.rows*e->width*sizeof(V4));
     }
     if (e->budget) {
       memset(out,0,size*sizeof(Pixel));
       for (size_t i=0;i<size;i++) {
-        out[i].samples=e->budget[offset+i];
+        size_t at=(y+i/roi.w)*e->width+roi.x+i%roi.w;
+        out[i].samples=e->budget[at];
         out[i].stamp=packet.generation;
       }
       wgpuQueueWriteBuffer(g->queue,b->result.handle,0,out,size*sizeof(Pixel));
     }
     bool ok=true;
-    if (!y) for (unsigned j=0;ok && j<passes;j++,submits++) {
+    if (y==roi.y) for (unsigned j=0;ok && j<passes;j++,submits++) {
       packet.iteration=j;
       ok=run(g,record(g,b,psos->bake,&packet,args,(1+(size_t)j)*batch_stride,0,input_mask,&extra,((unsigned)c[BS_CAM_PROBE_W]+3)/4,
                       ((unsigned)c[BS_CAM_PROBE_H]+3)/4,((unsigned)c[BS_CAM_PROBE_D]+3)/4));
     }
     if (ok && packet.di_fields) {
-      ok=run(g,record(g,b,psos->seed,&packet,args,0,0,input_mask,&extra,(e->width+7)/8,(packet.di_rows+7)/8,1));
+      ok=run(g,record(g,b,psos->seed,&packet,args,0,0,input_mask,&extra,
+                      (pt_grow(roi,6,e->width,e->height).w+7)/8,(packet.di_rows+7)/8,1));
       submits++;
     }
     for (packet.first=0;ok && packet.first<count;packet.first=packet.end,submits++) {
@@ -428,7 +438,7 @@ static const char *trace(Compute *g,TraceBuffers *b,uint64_t key,Exposure *e,con
       // Without this, a pass that never ran reads back the last strip's
       // sample counts. The stamps catch that too, but name it less plainly.
       size_t wipe=packet.first || e->budget ? 0 : size*sizeof(Pixel);
-      WGPUCommandEncoder enc=record(g,b,psos->path,&packet,args,0,wipe,mask,&extra,(e->width+7)/8,(packet.rows+7)/8,1);
+      WGPUCommandEncoder enc=record(g,b,psos->path,&packet,args,0,wipe,mask,&extra,(roi.w+7)/8,(packet.rows+7)/8,1);
       if (packet.end<count) ok=run(g,enc);
       else {
         ok=enc && bs_read(g,enc,b->result,b->read,out,size*planes*sizeof(Pixel));
@@ -444,6 +454,7 @@ static const char *trace(Compute *g,TraceBuffers *b,uint64_t key,Exposure *e,con
     }
     if (!bs_pop(g) || !ok) { err=PT_WGPU_DISPATCH_FAILED; break; }
     for (size_t j=0;j<size;j++) {
+      size_t at=(y+j/roi.w)*e->width+roi.x+j%roi.w;
       const Pixel *p=out+j;
       bool stale=p->stamp!=packet.generation || p->done!=count;
       if (stale || !p->samples || p->samples>count) {
@@ -454,26 +465,27 @@ static const char *trace(Compute *g,TraceBuffers *b,uint64_t key,Exposure *e,con
           err=PT_WGPU_DISPATCH_FAILED;
         } else {
           static _Thread_local char tile_err[256];
+          size_t full_j=(j/roi.w)*e->width+roi.x+j%roi.w;
           if (!stale || !p->samples)
-            pt_format_incomplete_tile(tile_err,sizeof tile_err,y,e->width,j,p->samples,count);
+            pt_format_incomplete_tile(tile_err,sizeof tile_err,y,e->width,full_j,p->samples,count);
           else
-            pt_format_stale_tile(tile_err,sizeof tile_err,y,e->width,j,p->stamp==packet.generation ? p->done : 0,count);
+            pt_format_stale_tile(tile_err,sizeof tile_err,y,e->width,full_j,p->stamp==packet.generation ? p->done : 0,count);
           err=tile_err;
         }
         break;
       }
       if (split) {
-        if (e->glossy) { e->output[offset+j]=p->total; e->glossy[offset+j]=out[size+j].total; }
-        else e->output[offset+j]=p->total+out[size+j].total;
-      } else e->output[offset+j]=p->total;
+        if (e->glossy) { e->output[at]=p->total; e->glossy[at]=out[size+j].total; }
+        else e->output[at]=p->total+out[size+j].total;
+      } else e->output[at]=p->total;
       if (media) {
         const Pixel *mp=out+media_plane*size+j;
-        e->media[offset+j]=(PtMedia){mp->total.xyz,mp->normal_z.xyz,mp->tint_rough.xyz};
+        e->media[at]=(PtMedia){mp->total.xyz,mp->normal_z.xyz,mp->tint_rough.xyz};
       }
       if (e->budget) {
-        Guide *guide=e->guide+offset+j;
+        Guide *guide=e->guide+at;
         if (guide->id!=p->id) { guide->id=UINT32_MAX-1; guide->tint=rgb(1); }
-      } else if (e->guide) e->guide[offset+j]=(Guide){.normal=p->normal_z.xyz,.tint=p->tint_rough.xyz,
+      } else if (e->guide) e->guide[at]=(Guide){.normal=p->normal_z.xyz,.tint=p->tint_rough.xyz,
                    .local=rgb(0),.z=p->normal_z.w,.rough=p->tint_rough.w,.id=p->id,.second=p->second};
     }
     if (err) break;

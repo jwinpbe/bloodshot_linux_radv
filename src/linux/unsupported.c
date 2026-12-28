@@ -74,16 +74,6 @@ uint64_t bloodshot_canvas_mediums(const uint32_t *mediums, uint64_t nmed) {
 uint32_t bloodshot_scene3d_outline(uint32_t, uint32_t, uint32_t, uint8_t *, size_t) { return 0u; }
 
 uint32_t bloodshot_viewer_slice(uint32_t) { return 0u; }
-// Region-render scissor is a MetalRT optimization; other hosts render the full frame and slice.
-void bloodshot_pathtrace_region(uint32_t, uint32_t, uint32_t, uint32_t) {}
-// Single-pixel MetalRT light-attribution probe is currently Metal-only.
-uint64_t bloodshot_pathtrace_pick(const float *, uint64_t, const uint32_t *, uint64_t,
-                                  const uint32_t *, uint64_t, const uint32_t *, uint64_t,
-                                  const float *, uint64_t, uint32_t, const float *, uint64_t,
-                                  const uint32_t *, uint64_t, const uint32_t *, uint64_t,
-                                  uint32_t, uint32_t, uint32_t, uint32_t, float *, uint64_t) {
-  return 0u;
-}
 
 // Shared by Linux and Windows. Return the byte count of the diagnostic.
 uint64_t bloodshot_liquid_step(const float *, uint64_t, const float *, uint64_t,

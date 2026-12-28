@@ -1,4 +1,4 @@
-/// Hermetic tests for true region-render `--crop` (MetalRT trace scissor + halo + reset)
+/// Hermetic tests for true region-render `--crop` (trace scissor + halo + reset)
 /// and `--pick x,y` (single-pixel hit, reflection ray, `aim_highlight`, and per-light attribution).
 namespace bloodshot
 
@@ -132,8 +132,8 @@ test "bloodshot.pick: aim_highlight and CLI argument parsing" {
     let _ = std.json.decode<std.json.Value>(j)?
 }
 
-test "bloodshot.crop: MetalRT region scissor is bit-identical across surface/full/atrous and resets cleanly" {
-    if std.os.target_os() != 1u8 { return }
+test "bloodshot.crop: region scissor is bit-identical across surface/full/atrous and resets cleanly" {
+    if std.os.target() is .Windows { return }
     provide { Host } {
         defer Host.pathtrace_region(0u32, 0u32, 0u32, 0u32)
         let w = 128u32; let h = 96u32
@@ -161,13 +161,16 @@ test "bloodshot.crop: MetalRT region scissor is bit-identical across surface/ful
         let after = trace_size(g, s, w, h)?
         cp_assert_roi_exact(full.view_of(), after.view_of(), w, CpRoi { x: 0, y: 0, w, h })
 
-        // 2. Full tier (BmControlGeneric = 2, flat_loop = 0).
-        let full_gen = cp_trace_ctrl(g, s, w, h, 2u32)?
-        Host.pathtrace_region(36u32, 24u32, 40u32, 32u32)
-        let sub_gen = cp_trace_ctrl(g, s, w, h, 2u32)?
-        cp_assert_roi_exact(full_gen.view_of(), sub_gen.view_of(), w, CpRoi { x: 36, y: 24, w: 40, h: 32 })
-        assert sub_gen[0] == 0.0 && sub_gen[1] == 0.0 && sub_gen[2] == 0.0
-        Host.pathtrace_region(0u32, 0u32, 0u32, 0u32)
+        // 2. Full tier (BmControlGeneric = 2, flat_loop = 0). Vulkan drivers take minutes to compile
+        // the all-features shader, so Linux traces this tier on the CPU, in the scissor test below.
+        if std.os.target() is .MacOs {
+            let full_gen = cp_trace_ctrl(g, s, w, h, 2u32)?
+            Host.pathtrace_region(36u32, 24u32, 40u32, 32u32)
+            let sub_gen = cp_trace_ctrl(g, s, w, h, 2u32)?
+            cp_assert_roi_exact(full_gen.view_of(), sub_gen.view_of(), w, CpRoi { x: 36, y: 24, w: 40, h: 32 })
+            assert sub_gen[0] == 0.0 && sub_gen[1] == 0.0 && sub_gen[2] == 0.0
+            Host.pathtrace_region(0u32, 0u32, 0u32, 0u32)
+        }
 
         // 3. Spatial atrous denoiser + 4-lane quartet (spp=16, denoise_passes=2, unaligned ROI).
         let (ga, sa) = cp_box_scene(16u32, 2u32)
@@ -180,8 +183,138 @@ test "bloodshot.crop: MetalRT region scissor is bit-identical across surface/ful
     }
 }
 
+/// One pass that reads neighbouring pixels per `case`, so a halo that is too small shows up.
+priv fn cp_reach_scene(case: u32) -> (Geometry3D, Scene3D) {
+    let g = Geometry3D {}
+    let sphere = g.add(Mesh3D.sphere(0.55, 3))
+    let panel = g.add(Mesh3D.panel())
+    let s = Scene3D {}
+    let glass = case == 4u32 || case == 7u32 // 7 adds the chroma exchange of dispersive photons
+    let (passes, coverage) = match case {
+        0u32 => (1u32, 0.8f32)
+        1u32 => (3u32, 0.62f32)
+        2u32 => (4u32, 0.0f32)
+        _ => (0u32, 0.0f32)
+    }
+    s.begin(
+        Camera3D {
+            eye: v3(0.0, 0.8, 3.8), target: v3(0.0, 0.0, 0.0), focus_distance: 3.3, fov_y_deg: 45.0
+            lens_radius: if case < 2u32 { 0.05 } else { 0.0 }
+        },
+        Trace3D {
+            sample_key: .Some(11u64), spp: 8u32, bounces: 4u32, denoise_passes: passes, coverage_filter: coverage
+            environment: v3(0.08, 0.09, 0.12)
+            candidates: if case == 1u32 || case == 3u32 { 4u32 } else { 0u32 }
+            adaptive_error: if case == 2u32 { 0.05 } else { 0.0 }, min_spp: 4u32
+            photons: if case == 7u32 { 4000u32 } else if glass { 60000u32 } else { 0u32 }
+            air: Air3D { sigma_s: if case == 5u32 { 0.08 } else { 0.0 }, steps: 4u32 }
+            probes: ProbeGrid3D {
+                origin: v3(-2.0, -1.0, -2.0), width: 4u32, height: 3u32, depth: 4u32
+                iterations: if case == 6u32 { 2u32 } else { 0u32 }
+            }
+        },
+    )
+    let floor = Transform3D.at(v3(0.0, -0.6, 0.0)).pitch(-std.f32.PI * 0.5).scaled(8.0, 8.0, 1.0)
+    s.instance(panel, floor, Material3D { albedo: v3(0.55, 0.52, 0.48), roughness: 0.8 })
+    s.instance(sphere, Transform3D.at(v3(-0.45, -0.05, 0.0)), Material3D {
+        albedo: v3(0.8, 0.35, 0.25), roughness: 0.1
+        ior: if glass { 1.5 } else { 0.0 }, transmission: if glass { 1.0 } else { 0.0 }
+        dispersion: if case == 7u32 { 0.02 } else { 0.0 }
+    })
+    s.instance(sphere, Transform3D.at(v3(0.55, -0.05, -0.2)), Material3D { albedo: v3(0.85, 0.78, 0.62), roughness: 0.18, metallic: 0.9 })
+    s.spot(panel, Spot3D {
+        center: if glass { v3(-0.6, 1.9, -1.9) } else { v3(-0.5, 2.6, 0.6) }
+        aim: v3(-0.45, 0.0, 0.0), radiance: v3(180.0, 170.0, 150.0), caustics: glass
+    })
+    s.softbox(panel, v3(0.5, 2.4, 1.0), v3(0.8, 0.0, 0.0), v3(0.0, 0.0, 0.8), v3(18.0, 17.0, 15.0))
+    (move g, move s)
+}
+
+/// Checks each case on the CPU and on `auto`, the hardware tracer where one exists. The backend is
+/// read from the environment, so the test re-runs itself once per backend.
+priv fn cp_scissor_exact(cases: [u32]) needs { Host, std.sys.Env, std.sys.Process } fails { Error, std.sys.IoError } {
+    let child = std.sys.Env.var("BLOODSHOT_CROP_CHILD")
+    if child is .None {
+        for mode in ["cpu", "auto"] {
+            let cmd = std.sys.command("/usr/bin/env")
+            cmd.args = ["BLOODSHOT_CROP_CHILD=$mode", "BLOODSHOT_TRACE=$mode", std.sys.Process.self_path()?]
+            cmd.args.append_move(std.os.args())
+            let out = std.sys.Process.run_status(cmd)?
+            if !(out.status is std.sys.Exit.Code { code: 0u8 }) {
+                fail err(ErrorKind.Host, "$mode scissor: ${out.stdout}${out.stderr}")
+            }
+        }
+        return
+    }
+    defer Host.pathtrace_region(0u32, 0u32, 0u32, 0u32)
+    let w = 96u32; let h = 64u32
+    for case in cases {
+        // The CPU also covers the generic tier; see the region test above.
+        let ctrl = if case == 0u32 && child == .Some("cpu") { 2u32 } else { 0u32 }
+        let (g, s) = cp_reach_scene(case)
+        let full = cp_trace_ctrl(g, s, w, h, ctrl)?
+        for roi in [
+            CpRoi { x: 41, y: 19, w: 23, h: 17 }, CpRoi { x: 0, y: 0, w: 9, h: 7 }
+            CpRoi { x: 81, y: 47, w: 15, h: 17 }, CpRoi { x: 30, y: 33, w: 1, h: 1 }
+        ] {
+            Host.pathtrace_region(roi.x, roi.y, roi.w, roi.h)
+            let sub = cp_trace_ctrl(g, s, w, h, ctrl)?
+            cp_assert_roi_exact(full.view_of(), sub.view_of(), w, roi)
+            for i in 0..sub.len() {
+                let x = ((i / 4) % 96).to_u32(); let y = (i / 384).to_u32()
+                if x < roi.x || x >= roi.x + roi.w || y < roi.y || y >= roi.y + roi.h { assert sub[i] == 0.0 }
+            }
+        }
+        // An oversized request clips to the frame; an empty one clears the scissor.
+        Host.pathtrace_region(0u32, 0u32, 4000u32, 4000u32)
+        assert count_diff_bits(full, cp_trace_ctrl(g, s, w, h, ctrl)?) == 0
+        Host.pathtrace_region(5u32, 5u32, 0u32, 9u32)
+        assert count_diff_bits(full, cp_trace_ctrl(g, s, w, h, ctrl)?) == 0
+    }
+}
+
+test "bloodshot.crop: Linux scissor is exact on CPU and wgpu through denoiser and light reservoirs" {
+    if std.os.target() != .Linux { return }
+    provide { Host, std.sys.SystemEnv, std.sys.SystemProcess } { cp_scissor_exact([0u32, 1u32, 2u32, 3u32])? }
+}
+
+test "bloodshot.crop: Linux scissor is exact on CPU and wgpu through caustics, air and probes" {
+    if std.os.target() != .Linux { return }
+    provide { Host, std.sys.SystemEnv, std.sys.SystemProcess } { cp_scissor_exact([4u32, 5u32, 6u32, 7u32])? }
+}
+
+test "bloodshot.crop: scissor is exact through masks, crevice AO, matte groups and rough glass" {
+    if std.os.target() != .Linux { return }
+    provide { Host } {
+        defer Host.pathtrace_region(0u32, 0u32, 0u32, 0u32)
+        let w = 96u32; let h = 64u32
+        let g = Geometry3D {}
+        let ball = g.add(Mesh3D.sphere(0.55, 3))
+        let panel = g.add(Mesh3D.panel())
+        let mask = g.image(2u32, 1u32, [30u8, 30u8, 30u8, 255u8, 220u8, 220u8, 220u8, 255u8])?
+        let s = Scene3D {}
+        s.begin(
+            Camera3D { eye: v3(0.0, 0.8, 3.8), target: v3(0.0, 0.0, 0.0), focus_distance: 3.9, fov_y_deg: 45.0 },
+            Trace3D { sample_key: .Some(11u64), spp: 8u32, bounces: 4u32, denoise_passes: 2u32, environment: v3(0.3, 0.4, 0.5) },
+        )
+        s.instance(ball, Transform3D.at(v3(-0.5, 0.0, 0.0)), Material3D {
+            roughness: 0.6, clearcoat: 1.0, matte_group: 2u8
+            masks: MaterialMasks3D { clearcoat: mask.r() }, weather: Weathering { ao_strength: 0.8, ao_radius: 0.5 }
+        })
+        s.instance(ball, Transform3D.at(v3(0.45, 0.0, 0.2)), Material3D { ior: 1.5, transmission: 1.0, transmission_roughness: 0.3 })
+        s.softbox(panel, v3(0.5, 2.4, 1.0), v3(0.8, 0.0, 0.0), v3(0.0, 0.0, 0.8), v3(18.0, 17.0, 15.0))
+        let full = trace_size(g, s, w, h)?
+        for roi in [CpRoi { x: 31, y: 17, w: 35, h: 29 }, CpRoi { x: 58, y: 31, w: 1, h: 1 }] {
+            Host.pathtrace_region(roi.x, roi.y, roi.w, roi.h)
+            let sub = trace_size(g, s, w, h)?
+            cp_assert_roi_exact(full.view_of(), sub.view_of(), w, roi)
+            assert sub[0] == 0.0 && sub[sub.len() - 1] == 0.0
+        }
+    }
+}
+
 test "bloodshot.crop: render_crop PNG matches full-frame still for 1x/2x scale and upscale and resets region" {
-    if std.os.target_os() != 1u8 { return }
+    if std.os.target() is .Windows { return }
     provide { std.sys.SystemFs, ui.WindowHost, Host } {
         let (pid, nonce) = std.sys.Fs.temp_seed("bm-crop-3d")
         let root = "target/bm-crop-3d-${pid}-${nonce}"
@@ -230,7 +363,7 @@ test "bloodshot.crop: render_crop PNG matches full-frame still for 1x/2x scale a
 }
 
 test "bloodshot.pick: ranks specular highlight lamp #1, detects occlusion, coat, and exact reflection" {
-    if std.os.target_os() != 1u8 { return }
+    if std.os.target() is .Windows { return }
     provide { Host } {
         let g = Geometry3D {}
         let panel = g.add(Mesh3D.panel())

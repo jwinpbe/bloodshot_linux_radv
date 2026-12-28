@@ -50,7 +50,7 @@ typedef struct {
   float fog_sun_inscatter,fog_anisotropy;
   uint32_t generation;
   V4 fog0,fog1;
-  uint32_t baked,pad[3];
+  uint32_t baked,left,columns,pad;
 } Batch;
 typedef struct {
   V4 nx,ny,nz;
@@ -65,7 +65,7 @@ typedef struct {
   V4 worst,next;
   uint32_t stamp,done,pad[2];
 } Pixel;
-static_assert(sizeof(Batch)==528 && offsetof(Batch,sw)==360 && offsetof(Batch,backdrop)==376 && offsetof(Batch,domain)==432 && offsetof(Batch,generation)==476 && offsetof(Batch,fog0)==480 && offsetof(Batch,baked)==512);
+static_assert(sizeof(Batch)==528 && offsetof(Batch,sw)==360 && offsetof(Batch,backdrop)==376 && offsetof(Batch,domain)==432 && offsetof(Batch,generation)==476 && offsetof(Batch,fog0)==480 && offsetof(Batch,baked)==512 && offsetof(Batch,left)==516 && offsetof(Batch,columns)==520);
 static_assert(sizeof(DrawPacket)==4*DrawWords+80 && sizeof(DrawPacket)==496 && sizeof(Pixel)==112 && offsetof(Pixel,stamp)==96);
 #pragma GCC visibility push(hidden)
 bool pt_reserve(Compute *g,Table *table,bool paged,size_t bytes);

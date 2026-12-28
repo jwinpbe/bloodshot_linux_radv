@@ -75,8 +75,45 @@ priv struct SessionSnapshot {
     priv camera_hash: FrameHash = FrameHash { lo: 0, hi: 0 }
     priv geom_hash: FrameHash = FrameHash { lo: 0, hi: 0 }
     priv light_hash: FrameHash = FrameHash { lo: 0, hi: 0 }
+    /// Masks, mediums, textures and sphere materials, which no draw bounds.
+    priv surface_hash: FrameHash = FrameHash { lo: 0, hi: 0 }
+    /// Tracer settings that change converged pixels; sample budgets only change noise.
+    priv trace_hash: FrameHash = FrameHash { lo: 0, hi: 0 }
+    /// The Linux and Windows print stage reads pixels far outside a partial trace.
+    priv reads_plate: bool = false
+    priv draws: Vec<FrameHash> = []
     priv cinema: bloodshot.gpu.CinemaGrade = bloodshot.gpu.CinemaGrade {}
     priv bounds: Vec<ObjectBounds> = []
+}
+
+/// Content digests of the resident geometry, taken once per scene build.
+@derive(Copy)
+priv struct GeometryDigest {
+    priv mesh: FrameHash
+    priv maps: FrameHash
+}
+
+priv fn hash_u32s(h_in: FrameHash, xs: [u32]) -> FrameHash {
+    let h = wy_step(h_in, xs.len, WY_S3)
+    let i: u64 = 0
+    while i < xs.len {
+        h = wy_step(h, xs[i].to_u64(), if i + 1 < xs.len { xs[i + 1].to_u64() } else { WY_S0 })
+        i += 2
+    }
+    h
+}
+
+priv fn geometry_digest(g: Geometry3D) -> GeometryDigest {
+    let mesh = wy_f32s(FrameHash { lo: WY_S1, hi: WY_S2 }, g.vertices.view_of())
+    mesh = hash_u32s(hash_u32s(mesh, g.indices.view_of()), g.spans.view_of())
+    GeometryDigest { mesh, maps: hash_u32s(FrameHash { lo: WY_S2, hi: WY_S3 }, g.maps.view_of()) }
+}
+
+/// Whether instance word `k` places the draw: open and close bases, origins, tag, mesh and kind.
+priv fn draw_word_is_spatial(k: u64) -> bool {
+    if k == INST_MESH || k == INST_KIND || k == VP_INST_VIS { return true }
+    let row = if k >= INST_CLOSE { k - INST_CLOSE } else { k }
+    row < 16 && row % 4 != 3
 }
 
 @inline
@@ -111,6 +148,7 @@ priv fn draw_kind_is_light(kind: f32) -> bool {
     k == DRAW_KIND_SOFTBOX || k == DRAW_KIND_STUDIO_LIGHT || k == DRAW_KIND_DIFFUSER
         || k == DRAW_KIND_STAR || k == DRAW_KIND_SPOT || k == DRAW_KIND_DIRECTIONAL
         || k == DRAW_KIND_SILK || k == DRAW_KIND_POINT_LIGHT || k == DRAW_KIND_BOUNCE_CARD
+        || k == DRAW_KIND_PLUME || k == DRAW_KIND_FOG
 }
 
 priv fn draw_transform_at(p: [f32], base: u64) -> Transform3D {
@@ -254,6 +292,14 @@ priv fn cinema_has_spatial_post(c: bloodshot.gpu.CinemaGrade) -> bool {
     glow || spatial
 }
 
+/// Whether developing one pixel reads others beyond the traced region. Linux applies glow even
+/// when the optical meter is on, so both readings of the grade count.
+priv fn stage_reads_plate(stage: Stage) -> bool {
+    let glow = bloodshot.gpu.CinemaGrade { veiling_fraction: 0.0, exposure_ev: 0.0, sensor_curve: 0.0, ..stage.cinema }
+    cinema_has_spatial_post(stage.cinema) || cinema_has_spatial_post(glow) || stage.lens.is_active()
+        || stage.layers.len() > 0 || stage.shaders.len() > 0 || stage.cards.params.len() > 4
+}
+
 priv fn stage_has_overlay_2d(stage: Stage, fb: ui.engine.FrameBuffers) -> bool {
     stage.layers.len() > 0 || stage.shaders.len() > 0 || stage.cards.params.len() > 4
         || fb.quads.len() > 0 || fb.tris.len() > 0 || fb.runs.len() > 0
@@ -263,6 +309,7 @@ priv fn stage_has_overlay_2d(stage: Stage, fb: ui.engine.FrameBuffers) -> bool {
 priv fn capture_session_snapshot(
     mut idx: PickIndex,
     g: Geometry3D,
+    digest: GeometryDigest,
     stage: Stage,
     fb: ui.engine.FrameBuffers,
     fw: u32,
@@ -286,18 +333,38 @@ priv fn capture_session_snapshot(
     cam_h = hash_f32_span(cam_h, p, 68, 4)
 
     let geom_h = FrameHash { lo: WY_S1, hi: WY_S2 }
-    geom_h = wy_step(geom_h, g.vertices.len(), g.indices.len())
-    geom_h = wy_step(geom_h, g.spans.len(), s.patch.data.len())
+    geom_h = wy_step(geom_h, digest.mesh.lo, digest.mesh.hi)
     if s.patch.state is .Ready {
         geom_h = wy_step(geom_h, s.patch.mesh.to_u64(), 1u64)
-        geom_h = hash_f32_span(geom_h, s.patch.data.view_of(), 0, s.patch.data.len())
+        geom_h = wy_f32s(geom_h, s.patch.data.view_of())
+        for e in s.patch.entries { geom_h = wy_step(geom_h, e, 1u64) }
     }
+    geom_h = wy_f32s(geom_h, s.spheres.data.view_of())
+    geom_h = hash_u32s(hash_u32s(geom_h, s.spheres.ext.view_of()), s.spheres.spans.view_of())
+
+    let surface_h = wy_f32s(FrameHash { lo: digest.maps.lo, hi: digest.maps.hi }, s.spheres.materials.view_of())
+    surface_h = hash_u32s(hash_u32s(surface_h, s.mat_exts.data.view_of()), s.mat_exts.ext_of_draw.view_of())
+    surface_h = hash_u32s(surface_h, s.mat_exts.mediums.view_of())
+
+    let trace_h = FrameHash { lo: WY_S3, hi: WY_S0 }
+    for k in [
+        CAM_DENOISE_PASSES, 16, 20, 21, 22, CAM_IN_FILTER_GLOSSY, 40, 41, 42, CAM_AIR_BILATERAL
+        CAM_AIR_EQUIANGULAR, CAM_SPLIT_GLASS, 56, 57, 58, 59, 60, 61, 62, CAM_PROBE_ITERS, CAM_TEMPORAL_GAMMA
+    ] {
+        trace_h = wy_step(trace_h, f32_canon_bits(p[k]).to_u64(), k)
+    }
+    trace_h = wy_step(trace_h, if s.sun_caustics { 1u64 } else { 0u64 }, if s.endpoint_motion { 1u64 } else { 0u64 })
+    trace_h = wy_f32s(trace_h, pass_reveal_pack(s.pass_reveal))
 
     let light_h = FrameHash { lo: WY_S2, hi: WY_S3 }
     // Sky (8..11), zenith/dome (24..28), air (28..36), HDRI (36..40), air box (72..80).
     light_h = hash_f32_span(light_h, p, 8, 3)
     light_h = hash_f32_span(light_h, p, 24, 16)
     light_h = hash_f32_span(light_h, p, 72, 8)
+    // Maps can light the scene through an HDRI, a cookie or an emissive texture.
+    light_h = wy_step(light_h, digest.maps.lo, digest.maps.hi)
+    light_h = wy_f32s(light_h, s.spheres.materials.view_of())
+    light_h = hash_u32s(light_h, s.mat_exts.mediums.view_of())
 
     let bounces = if p[13] >= 1.0 && std.f32.is_finite(p[13]) { std.f32.floor(p[13] + 0.5).to_u32() } else { 1u32 }
     let probe_iters = if p[CAM_PROBE_ITERS] > 0.0 && std.f32.is_finite(p[CAM_PROBE_ITERS]) {
@@ -307,7 +374,8 @@ priv fn capture_session_snapshot(
     let has_lens_shift = false
 
     let n_draws = draw_stream_count(p)
-    geom_h = wy_step(geom_h, n_draws, s.spheres.spans.len())
+    geom_h = wy_step(geom_h, n_draws, 0u64)
+    let draws = Vec.with_capacity<FrameHash>(n_draws)
     pick_index_ensure(mut idx, g)
     let n_meshes = idx.boxes.len()
     let open_cam = pick_cam_from_params(p)
@@ -335,22 +403,20 @@ priv fn capture_session_snapshot(
             }
         }
 
-        // Hash only spatial transform columns, visibility/shadow tag, mesh, kind, and cutout mask.
-        geom_h = hash_f32_pair(geom_h, kind, mesh_f)
-        geom_h = hash_f32_span(geom_h, p, base, 3)
-        geom_h = hash_f32_span(geom_h, p, base + 4, 3)
-        geom_h = hash_f32_span(geom_h, p, base + 8, 3)
-        geom_h = hash_f32_span(geom_h, p, base + 12, 4)
-        geom_h = hash_f32_span(geom_h, p, base + INST_CLOSE, 3)
-        geom_h = hash_f32_span(geom_h, p, base + INST_CLOSE + 4, 3)
-        geom_h = hash_f32_span(geom_h, p, base + INST_CLOSE + 8, 3)
-        geom_h = hash_f32_span(geom_h, p, base + INST_CLOSE + 12, 3)
+        // Split the record: what places the draw, and what it is made of.
+        let made_h = FrameHash { lo: WY_S0, hi: WY_S1 }
+        for w in 0..INST_WORDS {
+            let bits = f32_canon_bits(p[base + w]).to_u64()
+            if draw_word_is_spatial(w) { geom_h = wy_step(geom_h, bits, w) } else { made_h = wy_step(made_h, bits, w) }
+        }
+        // `light_hash` owns lamps, and `camera_hash` the lens record.
+        draws.push(if draw_kind_is_light(kind) || k == DRAW_KIND_LENS { FrameHash { lo: 0, hi: 0 } } else { made_h })
         let nys = p[base + INST_NORMAL_Y_SIGN]
         if std.f32.abs(nys) > 1.0 {
             geom_h = hash_f32_pair(geom_h, nys, p[base + INST_ALPHA_CUTOFF])
         }
 
-        if draw_kind_is_light(kind) || k == DRAW_KIND_FOG {
+        if draw_kind_is_light(kind) {
             light_h = wy_step(light_h, di, 1u64)
             light_h = hash_f32_span(light_h, p, base, INST_WORDS)
         } else {
@@ -409,16 +475,32 @@ priv fn capture_session_snapshot(
         camera_hash: cam_h
         geom_hash: geom_h
         light_hash: light_h
+        surface_hash: surface_h
+        trace_hash: trace_h
+        reads_plate: stage_reads_plate(stage)
+        draws: move draws
         cinema: stage.cinema.clone()
         bounds: move bounds
     }
 }
 
+/// Whether a changed material shows, or may show, outside `traced`.
+priv fn surface_changed_outside(cur: SessionSnapshot, prev: SessionSnapshot, traced: SessionRect) -> bool {
+    if cur.surface_hash != prev.surface_hash { return true }
+    // A different draw count already reports `shadow_or_transform`.
+    for i in 0..std.num.min<u64>(cur.draws.len(), prev.draws.len()) {
+        if cur.draws[i] == prev.draws[i] { continue }
+        let .Visible { rect } = prev.bounds[i].merge(cur.bounds[i]) else { return true }
+        if rect.union(traced) != traced { return true }
+    }
+    false
+}
+
 /// Lists every reason pixels outside a partial `rect`/`object` trace may differ from a full render.
-priv fn session_stale_reasons(cur: SessionSnapshot, prev: SessionSnapshot) -> Vec<str> {
+priv fn session_stale_reasons(cur: SessionSnapshot, prev: SessionSnapshot, traced: SessionRect) -> Vec<str> {
     let reasons: Vec<str> = []
     // MetalRT validates bounces in 1..=32; bounces == 1 is direct-only (has_bounces == false).
-    if cur.bounces > 1u32 || cur.probe_iters > 0u32 {
+    if cur.bounces > 1u32 || prev.bounces > 1u32 || cur.probe_iters > 0u32 || prev.probe_iters > 0u32 {
         reasons.push("indirect_bounces")
     }
     if cur.geom_hash != prev.geom_hash {
@@ -426,6 +508,12 @@ priv fn session_stale_reasons(cur: SessionSnapshot, prev: SessionSnapshot) -> Ve
     }
     if cur.light_hash != prev.light_hash {
         reasons.push("emissive_or_light")
+    }
+    if surface_changed_outside(cur, prev, traced) {
+        reasons.push("material_or_texture")
+    }
+    if cur.trace_hash != prev.trace_hash {
+        reasons.push("trace_settings")
     }
     if cur.has_transmissive || prev.has_transmissive {
         reasons.push("transmissive_or_caustics")

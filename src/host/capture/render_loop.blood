@@ -667,6 +667,17 @@ pub fn render_crop<Rig: Painter>(
     }
 
     let is_sub_roi = crop.x > 0 || crop.y > 0 || crop.w < fw || crop.h < fh
+    if is_sub_roi && std.os.target() != .MacOs {
+        // Linux and Windows develop the print from the whole plate: a glow or lens inside the crop
+        // needs light traced outside it.
+        let taps = CanvasSpec { shutter_samples: n_sub, ..spec }
+        let shot = ShotWindow.at(scene.cuts, crop.t_ns)
+        for s in 0..n_sub.to_u64() {
+            let t_ns = if n_sub > 1u8 { shot_tap_at(shot, crop.t_ns, s.to_u8(), taps) } else { crop.t_ns }
+            eval_scene_frame_host_into(scene, frame, t_ns, sh.window, mut eval.stage, mut eval.slab, mut eval.scratch, mut eval.fb)
+            if stage_reads_plate(eval.stage) { is_sub_roi = false }
+        }
+    }
     if is_sub_roi {
         Host.pathtrace_region(crop.x.to_u32(), crop.y.to_u32(), crop.w.to_u32(), crop.h.to_u32())
     }

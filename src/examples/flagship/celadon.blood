@@ -126,6 +126,17 @@ impl bloodshot.Painter for Table {
     }
 }
 
+priv fn timeline(settings: Settings) -> bloodshot.CompiledTimeline fails { bloodshot.Error } {
+    let seq = bloodshot.Seq.new()
+    let _ = seq.beat("Foot")
+    seq.seek(bloodshot.ms(settings.lift_ms + 730))
+    let _ = seq.beat("Rim")
+    seq.seek(bloodshot.ms(settings.lift_ms + LIFT_MS))
+    let _ = seq.beat("Interior")
+    seq.seek(bloodshot.ms(2000))
+    seq.compile_timeline()?
+}
+
 priv fn film(settings: Settings) -> bloodshot.Scene<Table> fails { bloodshot.Error } {
     let g = bloodshot.Geometry3D {}
     let table = Table {
@@ -134,16 +145,9 @@ priv fn film(settings: Settings) -> bloodshot.Scene<Table> fails { bloodshot.Err
         sweep: g.add(bloodshot.Mesh3D.cyclorama(30.0, 10.0, -8.0, 3.6, 12.0))
         card: g.add(bloodshot.Mesh3D.panel())
     }
-    let seq = bloodshot.Seq.new()
-    let _ = seq.beat("Foot")
-    seq.seek(bloodshot.ms(settings.lift_ms + 730))
-    let _ = seq.beat("Rim")
-    seq.seek(bloodshot.ms(settings.lift_ms + LIFT_MS))
-    let _ = seq.beat("Interior")
-    seq.seek(bloodshot.ms(2000))
     bloodshot.Scene<Table> {
         title: "Celadon", duration_ns: bloodshot.ms(2000), rig: move table, geometry: move g
-        spec: bloodshot.CanvasSpec.hd1080p60(), tl: seq.compile_timeline()?, audio: []
+        spec: bloodshot.CanvasSpec.hd1080p60(), tl: timeline(settings)?, audio: []
     }
 }
 
@@ -178,12 +182,21 @@ priv fn build_film(s: Settings) -> Result<bloodshot.Scene<Table>, bloodshot.Erro
     }
 }
 
+/// Every control shapes light, glaze or camera, so an edit keeps the cup's geometry.
+priv fn apply_controls(mut scene: bloodshot.Scene<Table>, move s: Settings) -> Result<(), bloodshot.Error> {
+    try {
+        scene.tl = timeline(s)?
+        scene.rig.settings = s
+        .Ok(())
+    } catch { e => .Err(e) }
+}
+
 /// Run Celadon with explicit film CLI arguments (used by `bloodshot demo`).
 pub fn run(args: Vec<str>) -> u8 needs {
     std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock,
     ui.WindowHost, bloodshot.Host, bloodshot.TextHost
 } {
-    bloodshot.run_parametric_cli(args, bind_controls, build_film)
+    bloodshot.run_live_cli(args, bind_controls, build_film, apply_controls)
 }
 
 pub fn main() -> u8 {

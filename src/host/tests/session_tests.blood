@@ -1,5 +1,5 @@
 /// Hermetic tests for the persistent `--session` NDJSON lookdev loop: protocol & `FilmParams`
-/// validation/undo, `diff_bgra8_splice` parity, and MetalRT partial `rect`/`object` re-renders.
+/// validation/undo, `diff_bgra8_splice` parity, and traced partial `rect`/`object` re-renders.
 namespace bloodshot
 
 @derive(Copy)
@@ -15,12 +15,15 @@ priv struct SessionTestPose {
     priv cue_ms: u64
     priv offset: V3
     priv matte: bool
+    /// Hero feature only the CPU tracer shades: 1 masks, 2 crevice AO, 3 matte group, 4 rough glass.
+    priv ext: u32
 }
 
 priv struct SessionTestRig {
     priv pose: SessionTestPose
     priv panel: MeshId
     priv sphere: MeshId
+    priv mask: Map3D
 }
 
 impl Painter for SessionTestRig {
@@ -58,6 +61,11 @@ impl Painter for SessionTestRig {
             roughness: r.pose.rough
             transmission: if r.pose.glass { 0.8 } else { 0.0 }
             ior: if r.pose.glass { 1.5 } else { 0.0 }
+            clearcoat: if r.pose.ext == 1u32 { 1.0 } else { 0.0 }
+            masks: if r.pose.ext == 1u32 { MaterialMasks3D { clearcoat: r.mask.r() } } else { MaterialMasks3D {} }
+            weather: Weathering { ao_strength: if r.pose.ext == 2u32 { 0.9 } else { 0.0 }, ao_radius: 3.0 }
+            matte_group: if r.pose.ext == 3u32 { 2u8 } else { 0u8 }
+            transmission_roughness: if r.pose.ext == 4u32 { 0.4 } else { 0.0 }
         }
         let pos = v3(r.pose.sphere_x + r.pose.offset.x, r.pose.offset.y, r.pose.offset.z)
         st.scene3d.instance(r.sphere, Transform3D.at(pos), hero_mat)
@@ -88,10 +96,11 @@ priv fn session_test_bind_inner(mut p: FilmParams) -> SessionTestPose fails { Er
     let finish = p.choice(ChoiceParam { name: "finish", domain: .Look, initial: "matte", choices: ["matte", "satin"] })?
     let _label = p.text(TextParam { name: "label", domain: .Edit, initial: "a", min_bytes: 0, max_bytes: 16 })?
     let offset = p.vec3(Vec3Param { name: "offset", domain: .Geo, initial: v3(0.0, 0.0, 0.0), min: -1.0, max: 1.0 })?
+    let ext = p.integer(IntParam { name: "ext", domain: .Look, initial: 0, min: 0, max: 4 })?
     SessionTestPose {
         tint, rough: rough.to_f32(), sphere_x: sphere_x.to_f32(), cam_x: cam_x.to_f32(),
         bounces: bounces.to_u32(), bloom, light_scale: light_scale.to_f32(), glass,
-        cue_ms, offset, matte: finish == "matte",
+        cue_ms, offset, matte: finish == "matte", ext: ext.to_u32(),
     }
 }
 
@@ -103,6 +112,7 @@ priv fn session_test_build(pose: SessionTestPose) -> Result<Scene<SessionTestRig
     let g = Geometry3D {}
     let panel = g.add(Mesh3D.panel())
     let sphere = g.add(Mesh3D.sphere(0.28, 2))
+    let mask = try { g.image(1u32, 1u32, [200u8, 200u8, 200u8, 255u8])? } catch { e => return .Err(e) }
     let spec = CanvasSpec {
         width_px: EvenPx(240u32), height_px: EvenPx(160u32), scale: BackingScale.OneX
         shutter_samples: SubSamples(1u8), shutter_deg: 0u16
@@ -110,10 +120,15 @@ priv fn session_test_build(pose: SessionTestPose) -> Result<Scene<SessionTestRig
     }
     .Ok(Scene<SessionTestRig> {
         title: "SessionTest", spec, duration_ns: NS_PER_S
-        rig: SessionTestRig { pose, panel, sphere }
+        rig: SessionTestRig { pose, panel, sphere, mask }
         tl: CompiledTimeline.empty(NS_PER_S), audio: [], cuts: []
         geometry: move g
     })
+}
+
+priv fn session_test_apply(mut scene: Scene<SessionTestRig>, move pose: SessionTestPose) -> Result<(), Error> {
+    scene.rig.pose = pose
+    .Ok(())
 }
 
 priv fn session_test_open() -> (LookdevSession, Scene<SessionTestRig>) fails { Error } {
@@ -129,7 +144,7 @@ priv fn session_send(
     mut sess: LookdevSession, mut scene: Scene<SessionTestRig>, line: str,
 ) -> (bool, std.json.Value) needs { std.sys.Fs, std.sys.Clock, ui.WindowHost, Host } fails { std.json.Bad } {
     let raw = std.bytes.of_str(line)
-    let keep = lookdev_dispatch_param(mut sess, mut scene, session_test_bind, session_test_build, raw.view_of())
+    let keep = lookdev_dispatch_param(mut sess, mut scene, session_test_bind, session_test_build, .Some(session_test_apply), raw.view_of())
     let val = std.json.decode_bytes<std.json.Value>(sess.reply.view_of())?
     (keep, move val)
 }
@@ -197,7 +212,7 @@ test "bloodshot.session: protocol, strict FilmParams validation, atomic set, bou
 
         // params lists all 12 declared controls with defaults and bounds.
         let (k0, r0) = session_send(mut sess, mut scene, "{\"cmd\":\"params\"}")?
-        assert k0 && json_bool(r0, "ok")? && json_list_len(r0, "params")? == 12
+        assert k0 && json_bool(r0, "ok")? && json_list_len(r0, "params")? == 13
         assert find_param_value(r0, "rough")? == std.json.decode<std.json.Value>("0.45")?
 
         // Empty undo returns a clean error.
@@ -234,7 +249,7 @@ test "bloodshot.session: protocol, strict FilmParams validation, atomic set, bou
         for line in bad_sets {
             let (kb, rb) = session_send(mut sess, mut scene, line)?
             assert kb && !json_bool(rb, "ok")?
-            assert json_list_len(rb, "valid")? == 12
+            assert json_list_len(rb, "valid")? == 13
             assert json_list_contains(rb, "valid", "rough")?
             assert sess.undo_stack.len() == depth_before
         }
@@ -359,7 +374,7 @@ priv fn assert_inside_identical(a: [u8], b: [u8], fw: u64, rx: u64, ry: u64, rw:
 }
 
 test "bloodshot.session.gpu: partial object and rect re-render, exactness, staleness, and auto-promotion" {
-    if std.os.target_os() != 1u8 { return }
+    if std.os.target() is .Windows | .Wasm { return }
     provide { std.sys.SystemFs, std.sys.Clock.Live, ui.WindowHost, Host } {
         let (pid, nonce) = std.sys.Fs.temp_seed("session-gpu")
         let dir = "target/session-gpu-$pid-$nonce"
@@ -445,7 +460,12 @@ test "bloodshot.session.gpu: partial object and rect re-render, exactness, stale
 
         let _ = session_send(mut sess, mut scene, "{\"cmd\":\"set\",\"name\":\"bloom\",\"value\":true}")?
         let (_, sp) = session_send(mut sess, mut scene, "{\"cmd\":\"render\",\"at\":\"f0\",\"out\":\"$dir/s5.png\",\"object\":1,\"spp\":2}")?
-        assert json_list_contains(sp, "stale_reasons", "post_bloom_or_grade")?
+        if std.os.target() is .Linux {
+            assert json_str(sp, "mode")? == "full" && json_str(sp, "fallback_reason")? == "post_reads_full_plate"
+        } else {
+            assert json_list_contains(sp, "stale_reasons", "post_bloom_or_grade")?
+        }
+        let _ = session_send(mut sess, mut scene, "{\"cmd\":\"undo\"}")?
 
         // 6. Auto-promotion to full with fallback_reason.
         let _ = session_send(mut sess, mut scene, "{\"cmd\":\"set\",\"name\":\"cam_x\",\"value\":0.5}")?
@@ -469,4 +489,142 @@ test "bloodshot.session.gpu: partial object and rect re-render, exactness, stale
         let (_, fe2) = session_send(mut sess, mut scene, "{\"cmd\":\"render\",\"at\":\"f5\",\"out\":\"$exr_p\",\"spp\":2}")?
         assert json_bool(fe2, "ok")?
     }
+}
+
+test "bloodshot.session.gpu: staleness carries until a full frame, strict promotes, and in-place edits match a rebuild" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.sys.SystemFs, std.sys.Clock.Live, ui.WindowHost, Host } {
+        let (pid, nonce) = std.sys.Fs.temp_seed("session-reuse")
+        let dir = "target/session-reuse-$pid-$nonce"
+        std.sys.Fs.make_dir_all(dir)?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        let (sess, scene) = session_test_open()?
+        defer lookdev_session_close(mut sess)
+        let head = "{\"cmd\":\"render\",\"at\":\"f0\",\"out\":\"$dir/a.png\",\"spp\":4"
+        let corner = "$head,\"rect\":[0,0,24,24]"
+
+        let (_, first) = session_send(mut sess, mut scene, "$head}")?
+        for key in ["setup_ms", "eval_ms", "trace_ms", "encode_ms", "elapsed_ms"] { assert json_f64(first, key)? >= 0.0 }
+
+        // A lamp edit stays reported after the partial trace that first saw it.
+        let (_, lit) = session_send(mut sess, mut scene, "{\"cmd\":\"set\",\"name\":\"light_scale\",\"value\":2.0}")?
+        assert !json_bool(lit, "rebuilt_scene")? && json_f64(lit, "set_ms")? >= 0.0
+        for _ in 0..2u64 {
+            let (_, r) = session_send(mut sess, mut scene, "$corner}")?
+            assert json_str(r, "mode")? == "rect" && json_bool(r, "may_be_stale_outside")?
+            assert json_list_contains(r, "stale_reasons", "emissive_or_light")?
+        }
+        let (_, strict) = session_send(mut sess, mut scene, "$corner,\"strict\":true}")?
+        assert json_str(strict, "mode")? == "full" && json_str(strict, "fallback_reason")? == "stale_outside_strict"
+        assert json_bool(strict, "changed")? && !json_bool(strict, "may_be_stale_outside")?
+        let (_, clean) = session_send(mut sess, mut scene, "$corner,\"strict\":true}")?
+        assert json_str(clean, "mode")? == "rect" && json_list_len(clean, "stale_reasons")? == 0
+        let (_, typed) = session_send(mut sess, mut scene, "$corner,\"strict\":1}")?
+        assert !json_bool(typed, "ok")?
+
+        // The sphere sits outside the corner, so its new color is stale there.
+        let _ = session_send(mut sess, mut scene, "{\"cmd\":\"set\",\"name\":\"tint\",\"value\":\"#2288ee\"}")?
+        let (_, away) = session_send(mut sess, mut scene, "$corner}")?
+        assert json_list_len(away, "stale_reasons")? == 1 && json_list_contains(away, "stale_reasons", "material_or_texture")?
+
+        // Look edits kept the scene; a geometry edit rebuilds it, and the pictures agree.
+        let _ = session_send(mut sess, mut scene, "$head}")?
+        let (_, moved) = session_send(mut sess, mut scene, "{\"cmd\":\"set\",\"name\":\"sphere_x\",\"value\":0.5}")?
+        assert json_bool(moved, "rebuilt_scene")?
+        let (_, back) = session_send(mut sess, mut scene, "{\"cmd\":\"undo\"}")?
+        assert json_bool(back, "rebuilt_scene")?
+        let (_, same) = session_send(mut sess, mut scene, "$head}")?
+        assert json_bool(same, "ok")? && !json_bool(same, "changed")?
+        let (_, recolor) = session_send(mut sess, mut scene, "{\"cmd\":\"undo\"}")?
+        assert !json_bool(recolor, "rebuilt_scene")?
+    }
+}
+
+test "bloodshot.session.gpu: mask, weather, matte and rough-glass edits keep geometry, report staleness and match a fresh session" {
+    if std.os.target() != .Linux { return }
+    provide { std.sys.SystemFs, std.sys.Clock.Live, ui.WindowHost, Host } {
+        let (pid, nonce) = std.sys.Fs.temp_seed("session-ext")
+        let dir = "target/session-ext-$pid-$nonce"
+        std.sys.Fs.make_dir_all(dir)?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        let head = "{\"cmd\":\"render\",\"at\":\"f0\",\"out\":\"$dir/a.png\",\"spp\":4"
+        for ext in 1..5u64 {
+            let (sess, scene) = session_test_open()?
+            defer lookdev_session_close(mut sess)
+            let glass = ext == 4
+            let _ = session_send(mut sess, mut scene, "{\"cmd\":\"set\",\"name\":\"glass\",\"value\":$glass}")?
+            let _ = session_send(mut sess, mut scene, "$head}")?
+            let edit = "{\"cmd\":\"set\",\"name\":\"ext\",\"value\":$ext}"
+            let (_, set) = session_send(mut sess, mut scene, edit)?
+            assert json_bool(set, "ok")? && !json_bool(set, "rebuilt_scene")?
+            let (_, away) = session_send(mut sess, mut scene, "$head,\"rect\":[0,0,24,24]}")?
+            assert json_str(away, "mode")? == "rect" && json_list_contains(away, "stale_reasons", "material_or_texture")?
+            let (_, hero) = session_send(mut sess, mut scene, "$head,\"object\":1}")?
+            assert json_str(hero, "mode")? == "object" && json_bool(hero, "may_be_stale_outside")?
+            // A matte group only names pixels in the matte AOV; under auto, switching wgpu -> CPU can differ by 1 LSB.
+            if ext != 3 { assert json_bool(hero, "changed")? }
+            let part = sess.cached_bgra.clone()
+            let (_, strict) = session_send(mut sess, mut scene, "$head,\"rect\":[0,0,24,24],\"strict\":true}")?
+            assert json_str(strict, "fallback_reason")? == "stale_outside_strict"
+
+            let (new_sess, new_scene) = session_test_open()?
+            defer lookdev_session_close(mut new_sess)
+            let _ = session_send(mut new_sess, mut new_scene, "{\"cmd\":\"set\",\"values\":{\"glass\":$glass,\"ext\":$ext}}")?
+            let _ = session_send(mut new_sess, mut new_scene, "$head}")?
+            assert std.bytes.eq(sess.cached_bgra.view_of(), new_sess.cached_bgra.view_of())
+            let rect = hero.get("traced_rect")?
+            assert_inside_identical(part.view_of(), new_sess.cached_bgra.view_of(), 240,
+                json_u64_at(rect, 0)?, json_u64_at(rect, 1)?, json_u64_at(rect, 2)?, json_u64_at(rect, 3)?)
+        }
+    }
+}
+
+priv fn snap_edited(mut eval: EvalHarness, g: Geometry3D, slot: u64) -> SessionSnapshot {
+    let had = eval.stage.scene3d.params[slot]
+    eval.stage.scene3d.params[slot] = if had == 0.25 { 0.75 } else { 0.25 }
+    let idx = pick_index_new()
+    let snap = capture_session_snapshot(mut idx, g, geometry_digest(g), eval.stage, eval.fb, 240u32, 160u32)
+    eval.stage.scene3d.params[slot] = had
+    move snap
+}
+
+test "bloodshot.session: every camera, trace, lamp, transform and material word reaches a staleness hash" {
+    let g = Geometry3D {}
+    let panel = g.add(Mesh3D.panel())
+    let ball = g.add(Mesh3D.sphere(0.3, 1))
+    let spec = CanvasSpec { width_px: EvenPx(240u32), height_px: EvenPx(160u32), scale: BackingScale.OneX, ..CanvasSpec.hd1080p60() }
+    let eval = EvalHarness.for_spec(CompiledTimeline.empty(NS_PER_S), spec)
+    eval.stage.scene3d.begin(
+        Camera3D { eye: v3(0.0, 0.5, 4.0), target: v3(0.0, 0.0, 0.0), focus_distance: 4.0, fov_y_deg: 45.0, lens_radius: 0.02 }, Trace3D { bounces: 1u32 }
+    )
+    eval.stage.scene3d.instance(ball, Transform3D {}, Material3D {})
+    eval.stage.scene3d.softbox(panel, v3(0.4, 2.5, 1.2), v3(0.8, 0.0, 0.0), v3(0.0, 0.0, 0.8), v3(9.0, 9.0, 9.0))
+    let idx = pick_index_new()
+    let base = capture_session_snapshot(mut idx, g, geometry_digest(g), eval.stage, eval.fb, 240u32, 160u32)
+
+    // Focus, lens radius, roll and blades are camera edits; sky, dome, air and HDRI are light.
+    for k in 0..CAM_WORDS {
+        // Sample budgets and keys only change noise; the history words lay out the packet.
+        if k == 12 || (k >= 17 && k <= 19) || k == 55 || k == 64 || k == 65 || k == 67 { continue }
+        let cur = snap_edited(mut eval, g, k)
+        let camera = k < 8 || k == 11 || (k >= 44 && k <= 52) || (k >= 68 && k <= 71)
+        let light = (k >= 8 && k <= 10) || (k >= 24 && k < 40) || k >= 72
+        assert (cur.camera_hash != base.camera_hash) == camera
+        assert (cur.light_hash != base.light_hash) == light
+        let other = cur.trace_hash != base.trace_hash || cur.bounces != base.bounces || cur.exposure_bits != base.exposure_bits
+        assert camera || light || other || k == 13
+    }
+    for w in 0..INST_WORDS {
+        // Changing the kind can hide the mesh word's meaning, but never the edit itself.
+        let ball_cur = snap_edited(mut eval, g, CAM_WORDS + w)
+        assert ball_cur.geom_hash != base.geom_hash || ball_cur.draws[0] != base.draws[0]
+        let lamp_cur = snap_edited(mut eval, g, CAM_WORDS + INST_WORDS + w)
+        assert lamp_cur.light_hash != base.light_hash || w == INST_KIND
+        assert (lamp_cur.geom_hash != base.geom_hash) == draw_word_is_spatial(w)
+    }
+    // Same stream lengths, one vertex moved.
+    g.vertices[0] = g.vertices[0] + 0.5
+    let bent = capture_session_snapshot(mut idx, g, geometry_digest(g), eval.stage, eval.fb, 240u32, 160u32)
+    let whole = SessionRect { x: 0u32, y: 0u32, w: 120u32, h: 160u32 }
+    assert session_stale_reasons(bent, base, whole) == ["shadow_or_transform"]
 }

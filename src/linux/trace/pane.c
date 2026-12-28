@@ -3,10 +3,6 @@
 #include "air.h"
 #include "fire.h"
 
-static bool on_face(const Object *o,V p) {
-  V q=project(o->dual,p-o->open.o);
-  return fabsf(q.x)<.5f && fabsf(q.y)<.5f;
-}
 float pt_clean(const World *w,const Object *o,V p,float ci,float width) {
   float tau=o->m.lamp.x;
   if (o->m.maps.z) {
@@ -108,7 +104,7 @@ Hit pt_panes(const World *w,Hit h,Ray *r,float time,Net n,unsigned depth,float p
     if (!entry) *weight*=exp3(-m->medium.xyz*h.t);
     float choose=draw(n,k),leg=m->cone.x/hi(1.e-6f,ct);
     V rear=p+leg*through,back=rear+leg*reflect(through,normal);
-    if (entry && m->cone.y>0 && on_face(o,rear) && on_face(o,back)) {
+    if (entry && m->cone.y>0 && pt_on_face(o,rear) && pt_on_face(o,back)) {
       if (m->cone.z>0) mirror=ripple(m,d,normal,draw(n,k+3),draw(n,k+4));
       V beer=exp3(-m->medium.xyz*leg);
       V front=rho,pass=(1-rho)*(1-rho)*beer,ghost=pass*rho*beer,tail=(1-rho)*rho*rho*beer*beer;

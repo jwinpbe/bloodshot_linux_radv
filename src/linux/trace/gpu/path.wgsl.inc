@@ -530,12 +530,12 @@ fn trace(@builtin(workgroup_id) block:vec3u,@builtin(local_invocation_index) lan
     let x=(lane&3u)|((lane>>1u)&4u);
     let y=((lane>>2u)&1u)|((lane>>3u)&6u);
     let id=block.xy*8u+vec2u(x,y);
-    if(id.x>=cam.size.x || id.y>=cam.rows) {return;}
-    let p=vec2u(id.x,id.y+cam.origin);
-    let i=id.y*cam.size.x+id.x;
+    if(id.x>=cam.columns || id.y>=cam.rows) {return;}
+    let p=vec2u(id.x+cam.left,id.y+cam.origin);
+    let i=id.y*cam.columns+id.x;
     let seed=hash32(p.y*cam.size.x+p.x+u32(cam.history.x)*0x9e3779b9u);
     let split=cam.quality.z>0.;
-    let strip=cam.size.x*cam.rows;
+    let strip=cam.columns*cam.rows;
     let moff=select(strip,2u*strip,split);
     var pixel:Pixel;
     var gpix:Pixel;

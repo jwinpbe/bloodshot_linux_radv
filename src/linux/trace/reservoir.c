@@ -37,8 +37,11 @@ static void seed_row(void *ptr,unsigned y) {
   const Exposure *e=ctx->e;
   const World *w=e->world;
   unsigned count=w->c[BS_CAM_DI_CANDIDATES];
+  // Neighbours are drawn from a 13 x 13 window around the receiver.
+  Region roi=pt_grow(e->roi,6,e->width,e->height);
+  if (!pt_has_row(roi,y)) return;
   Lens lens=ctx->lens;
-  for (unsigned x=0;x<e->width;x++) {
+  for (unsigned x=roi.x;x<roi.x+roi.w;x++) {
     if (w->alpha) pt_set_coverage_key(hash32(y*e->width+x+(uint32_t)w->c[BS_CAM_SAMPLE_TICK]*0x9e3779b9u));
     Ray r={lens.eye,unit(axis_ray(lens,x+.5f,y+.5f,e->width,e->height))};
     Hit h=pt_hit(w,r,.5f,Primary,0,FLT_MAX);

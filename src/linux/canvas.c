@@ -4,6 +4,7 @@
 #include "../mac/negative_exr.h"
 #include "../gpu/pathtrace_overrides.h"
 #include "../gpu/pathtrace_mat_ext_abi.h"
+#include "trace/pick.h"
 #include "custom.h"
 #include <stdint.h>
 #include <stdlib.h>
@@ -663,6 +664,30 @@ uint64_t bloodshot_pathtrace_linear_mediums(
   uint64_t ok = bloodshot_pathtrace_linear_mat_ext(v,nv,i,ni,s,ns,maps,nm,p,np,exts,nexts,ext_of_draw,ndraws,w,h,out,len);
   pt_mediums_clear_pending();
   return ok;
+}
+// One pixel on the CPU reference, whichever tracer renders the film.
+uint64_t bloodshot_pathtrace_pick(
+    const float *v, uint64_t nv, const uint32_t *i, uint64_t ni,
+    const uint32_t *s, uint64_t ns, const uint32_t *maps, uint64_t nm,
+    const float *p, uint64_t np, uint32_t mesh, const float *tail, uint64_t nt,
+    const uint32_t *exts, uint64_t nexts, const uint32_t *ext_of_draw, uint64_t ndraws,
+    uint32_t w, uint32_t h, uint32_t px, uint32_t py, float *out, uint64_t len) {
+  static _Thread_local Scene sensor;
+  frame.error[0] = 0;
+  if ((nv && !v) || (ni && !i) || (ns && !s) || (nm && !maps) || (np && !p) || (nt && !tail))
+    return fail("invalid Scene3D pick slice");
+  const float *ep = p;
+  float *owned = NULL;
+  char oerr[160] = {0};
+  if (!bs_trace_apply_env_overrides(p, np, &ep, &owned, oerr, sizeof(oerr))) return fail(oerr);
+  // Pending even when empty, so the canvas scene stays the one a later table is staged on.
+  const char *e = pt_mat_ext_pending(exts, nexts, ext_of_draw, ndraws);
+  if (!e) e = pt_prepare(&sensor, (Input){v, i, s, maps, ep, nv, ni, ns, nm, np},
+                         nt ? &(Patch){tail, nt, mesh} : NULL, 0);
+  pt_mat_ext_clear_pending();
+  free(owned);
+  if (!e) e = pt_pick(&sensor, w, h, px, py, out, len);
+  return e ? fail(e) : 1;
 }
 uint64_t bloodshot_pathtrace_chart(const float *c, uint64_t nc, float *out, uint64_t n) {
   frame.error[0] = 0;

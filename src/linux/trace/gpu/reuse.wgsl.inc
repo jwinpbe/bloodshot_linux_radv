@@ -25,8 +25,10 @@ fn support(s:Surface,l:Closure)->u32 {
 @compute @workgroup_size(8,8)
 fn seed(@builtin(global_invocation_id) id:vec3u,@builtin(local_invocation_index) lane:u32) {
     wgLane=lane;
-    if(id.x>=cam.size.x || id.y>=cam.diRows) {return;}
-    let p=vec2u(id.x,id.y+cam.diOrigin);
+    // Neighbours are drawn from a 13 x 13 window around the receiver.
+    let left=max(cam.left,6u)-6u;
+    if(id.x>=min(cam.left+cam.columns+6u,cam.size.x)-left || id.y>=cam.diRows) {return;}
+    let p=vec2u(id.x+left,id.y+cam.diOrigin);
     reservoirs(p);
     let at=stampIndex(p);
     aux[at.x][at.y]=f32(cam.generation);

@@ -167,8 +167,7 @@ static inline __attribute__((always_inline)) V path(
     if (m->finish.w>0 || (!terminal && m->medium.w<=1 && !m->pbr.y && peak(m->emit.xyz)>0)) {
       // The explicit forward estimator owns E→opaque→transmission(s)→spot.
       if (receiver && caustic && !inside && ((m->finish.w==BS_DRAW_SPOT && m->lamp.z && c[BS_CAM_PHOTONS]) ||
-          (w->glass && !w->dispersion && c[BS_CAM_DENOISE_PASSES]>0 && c[BS_CAM_HISTORY_COUNT]==0 &&
-          c[BS_CAM_FIREFLY_LIMIT]>0 && c[BS_CAM_PHOTONS]==0 && c[BS_CAM_BOUNCES]>=4))) break;
+          pt_clear_shadow(w))) break;
       float ratio=1;
       if (pdf>0 && m->finish.w>0 && m->finish.w!=4) {
         Ray lr=last_dist>0.f ? (Ray){r.o-r.d*last_dist,r.d} : r;
@@ -210,20 +209,7 @@ static inline __attribute__((always_inline)) V path(
       r=(Ray){offset(s.p,-s.geometric),r.d};
       continue;
     }
-    if (!solid && m->medium.w<=1 && s.strand.y==0) {
-      s.frame.z=valid_reflection(s.geometric,-r.d,s.frame.z);
-      V tx=s.frame.x-s.frame.z*dot(s.frame.x,s.frame.z);
-      s.frame.x=dot(tx,tx)>1.e-16f ? unit(tx) : basis(s.frame.z).x;
-      V b=cross(s.frame.z,s.frame.x);
-      s.frame.y=dot(b,s.frame.y)<0 ? -b : b;
-      if (m->scatter.w) {
-        s.coat_frame.z=valid_reflection(s.geometric,-r.d,s.coat_frame.z);
-        V ctx=s.coat_frame.x-s.coat_frame.z*dot(s.coat_frame.x,s.coat_frame.z);
-        s.coat_frame.x=dot(ctx,ctx)>1.e-16f ? unit(ctx) : basis(s.coat_frame.z).x;
-        V cb=cross(s.coat_frame.z,s.coat_frame.x);
-        s.coat_frame.y=dot(cb,s.coat_frame.y)<0 ? -cb : cb;
-      } else s.coat_frame=s.frame;
-    }
+    if (!solid) pt_face_view(m,&s,-r.d);
     if (m->pbr.y || o->canopy) {
       V em=s.emission;
       float ss=1.f,ds=1.f;
@@ -422,7 +408,9 @@ static inline __attribute__((always_inline)) V path(
 static inline __attribute__((always_inline)) void pixels(void *ptr,unsigned y,bool simple) {
   Exposure *e=ptr;
   const float *c=e->world->c;
-  for (unsigned x=0;x<e->width;x++) {
+  Region roi=e->roi;
+  if (!pt_has_row(roi,y)) return;
+  for (unsigned x=roi.x;x<roi.x+roi.w;x++) {
     unsigned pixel=y*e->width+x;
     Net n={hash32(pixel+(uint32_t)c[BS_CAM_SAMPLE_TICK]*0x9e3779b9u),0,(e->control&White)!=0};
     const float *bg=e->backdrop ? e->backdrop+4*pixel : NULL;
@@ -604,6 +592,9 @@ const char *pt_render(Scene *s,unsigned w,unsigned h,const float *backdrop,float
   bool need_media=(aov.mask&PtAovMedia)!=0;
   bool need_matte=(aov.mask&PtAovMatte)!=0;
   bool need_groups=(aov.mask&PtAovLightGroups)!=0;
+  // Reprojection and diagnostic plates need every pixel.
+  Region core=c[BS_CAM_HISTORY_COUNT] || aov.mask ? (Region){0,0,w,h} : pt_region(w,h);
+  e.roi=pt_grow(core,filter_here ? pt_filter_reach(c) : 0,w,h);
   if ((ps=plate_acquire(n))) {
     owned=false;
     void *po=plate_grow(ps->output,&ps->out_cap,sizeof(V4)*n);
@@ -650,7 +641,9 @@ const char *pt_render(Scene *s,unsigned w,unsigned h,const float *backdrop,float
   if ((error=pt_photons(&e))) goto done;
   if ((error=pt_shafts(&e))) goto done;
   if ((aov.mask&(PtAovMedia|PtAovMatte|PtAovLightGroups)) && (error=pt_aov_write(&aov,PtAovMedia|PtAovMatte|PtAovLightGroups,&e,tick))) goto done;
-  for (size_t j=0;j<n;j++) {
+  if (!pt_covers(core,w,h)) memset(out,0,n*sizeof(V4));
+  for (unsigned y=core.y;y<core.y+core.h;y++) for (unsigned x=core.x;x<core.x+core.w;x++) {
+    size_t j=(size_t)y*w+x;
     V4 v=e.output[j];
     if (!finite3(v.xyz) || !isfinite(v.w)) { error="non-finite Scene3D sample"; goto done; }
     for (int k=0;k<4;k++)

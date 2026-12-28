@@ -2,17 +2,6 @@
 // integrate.c. Included solely by src/linux/trace/integrate.c.
 #pragma once
 
-static inline V valid_reflection(V ng,V v,V n) {
-  V r=2*dot(v,n)*n-v;
-  float rng=dot(r,ng),vng=hi(0,dot(v,ng)),thresh=lo(.08f,vng);
-  if (rng>=thresh) return n;
-  V proj=r-ng*rng;
-  float plen=sqrtf(dot(proj,proj));
-  V rn=plen>1.e-6f ? proj*(sqrtf(hi(0,1-thresh*thresh))/plen)+ng*thresh : ng;
-  V h=v+rn;
-  return dot(h,h)>1.e-8f ? unit(h) : ng;
-}
-
 // A lottery in sample zero cannot decide its own weight. Keep full
 // paths for a vitreous first hit at either shoulder of a moving exposure
 // (one central pinhole ray when static). Pilots never contribute colour.

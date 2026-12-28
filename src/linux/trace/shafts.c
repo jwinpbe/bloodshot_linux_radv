@@ -82,7 +82,12 @@ static V scatter(const World *w,Ray ray,Chord chord,unsigned seed) {
 static void shoot(void *ptr,unsigned y) {
   Fog *f=ptr;
   const World *w=f->e->world;
-  for (unsigned x=0;x<f->w;x++) {
+  // The 5 x 5 upsampling kernel around each output pixel, at half resolution.
+  Region roi=f->e->roi;
+  Region half={roi.x/2,roi.y/2,(roi.x+roi.w-1)/2-roi.x/2+1,(roi.y+roi.h-1)/2-roi.y/2+1};
+  half=pt_grow(half,2,f->w,f->h);
+  if (!pt_has_row(half,y)) return;
+  for (unsigned x=half.x;x<half.x+half.w;x++) {
     unsigned i=y*f->w+x;
     Ray r={f->lens.eye,unit(axis_ray(f->lens,x*2+.5f,y*2+.5f,f->e->width,f->e->height))};
     Hit h=pt_hit(w,r,.5f,Primary,0,w->c[BS_CAM_AIR_DISTANCE]);
@@ -135,7 +140,9 @@ static void composite(void *ptr,unsigned y) {
   Fog *f=ptr;
   Exposure *e=f->e;
   const float *c=e->world->c;
-  for (unsigned x=0;x<e->width;x++) {
+  Region roi=e->roi;
+  if (!pt_has_row(roi,y)) return;
+  for (unsigned x=roi.x;x<roi.x+roi.w;x++) {
     unsigned pixel=y*e->width+x;
     V sum;
     if (!c[BS_CAM_AIR_BILATERAL]) sum=f->fog[f->w*(y/2)+x/2].xyz;
