@@ -5,13 +5,23 @@
 
 ## Report a vulnerability
 
-Report it privately through [GitHub Security Advisories](https://github.com/anomalyco/bloodshot/security/advisories/new). Please do not open a public issue. Include:
+This is an unofficial fork. First check whether the problem also happens on the stock [`anomalyco/bloodshot`](https://github.com/anomalyco/bloodshot) commit named in the [README](../README.md).
+
+### In upstream Bloodshot
+
+If stock upstream is affected, report it privately to Anomaly through [upstream's GitHub Security Advisories](https://github.com/anomalyco/bloodshot/security/advisories/new). Please do not open a public issue. Include:
 
 - The component and version (`bloodshot --version`) or commit.
 - Your operating system and architecture.
 - The smallest reproducer that shows the problem, and its impact.
 
-We will acknowledge your report, work on a fix with you, and coordinate disclosure. Only the latest release and `dev` receive fixes.
+Anomaly's policy is to acknowledge the report, work on a fix with you, and coordinate disclosure. Upstream fixes only its latest release and `dev`.
+
+### Only in this fork
+
+- Do not open a public issue, pull request, or discussion with exploit details.
+- Do not send it to Anomaly's advisory page, since Anomaly does not maintain this fork.
+- If private vulnerability reporting is enabled on this fork's GitHub Security tab, report it there. Otherwise, no private security contact is published for this fork yet.
 
 ## What is in scope
 

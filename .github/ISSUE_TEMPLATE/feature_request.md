@@ -6,9 +6,9 @@ labels: enhancement
 ---
 
 <!--
-Security issue? Do not file it here. Use https://github.com/anomalyco/bloodshot/security/advisories/new.
-Note: Bloodshot does not accept external pull requests or code patches. Please describe the
-problem and desired behavior only; do not paste patches, diffs, or implementation code.
+This is an unofficial fork of anomalyco/bloodshot.
+Suggest only changes to what this fork adds. Suggest the rest upstream.
+Security issue? Do not file it here. Read .github/SECURITY.md first.
 -->
 
 **Problem**

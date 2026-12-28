@@ -1,5 +1,5 @@
 blank_issues_enabled: false
 contact_links:
-  - name: Report a security vulnerability
+  - name: Report a vulnerability in upstream Bloodshot
     url: https://github.com/anomalyco/bloodshot/security/advisories/new
-    about: Report vulnerabilities privately through GitHub Security Advisories. Do not open a public issue.
+    about: Only for vulnerabilities that stock anomalyco/bloodshot also has. For problems only in this fork, read .github/SECURITY.md first, and do not post them publicly.

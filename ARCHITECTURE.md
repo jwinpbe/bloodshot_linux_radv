@@ -373,6 +373,58 @@ Encoder                                   AVAssetWriter (H.264, HEVC, ProRes 444
   dispatches. Compare prints via `blood run tools.rolls.main -- inspect PRINT.mp4 WORKPRINT.mp4`;
   `src/host/tests/gpu_pathtrace_tests.blood` checks linear output before bloom and display mapping.
 
+### Linux path tracer
+
+This fork's Linux renderer and lookdev changes live in the files below. The `Scene3D` packet
+layout is shared with Metal and Windows, so an ABI change belongs in `src/gpu/` and has to land
+in every host together.
+
+- **Backends.** `BLOODSHOT_TRACE` accepts `auto` (default), `cpu`, or `wgpu`. The CPU tracer is
+  the reference and covers more features. The wgpu tracer runs the core path tracer. `auto` uses
+  wgpu when a hardware adapter is present and the scene fits its feature set, and otherwise
+  prints the reason and traces on the CPU.
+- **CPU-only features.** `MatExt` (`src/linux/trace/mat_ext.c`, `mat_ext.h`) carries material
+  masks, `weave`, `dielectric_priority`, `triplanar_scale`, weathering, `specular_aa`, and
+  `matte_group` with its `matte` AOV. The CPU also handles volumes, alpha cutouts, holdouts,
+  light groups and rotated or textured spheres. Both tracers support rough glass.
+- **wgpu shaders.** Path shaders specialize on 33 feature flags (29 boolean shader flags plus
+  `FireOn`, `MediaOn`, `SphereOn`, and `Paged`; upstream uses 19).
+  Traversal visits the nearest BVH2 child first and keeps its stack in workgroup memory
+  (`bvhStack`, 40 interleaved words per lane) instead of following ropes. Opaque shadow rays stop
+  at the first hit before any transparent casters are stepped through.
+- **CPU BVHs.** Trees with 8,192 or more boxes build across worker threads in a deterministic
+  split order. Meshes cap at 28 levels, and the instance tree uses the rest of the traversal
+  stack (up to 40 levels in total).
+- **Submissions.** Hardware adapters use upstream `#329`'s adaptive row+spp `PtBatchPacer`
+  (starting at a 1-spp probe strip up to `PT_BATCH_PROBE_PIXELS`, 8-row aligned, targeting 250 ms
+  per drained submit; software adapters skip pacing). Integrated GPUs keep `tile_policy.h`'s
+  65,536-pixel / 4-spp full-frame caps; small ROI crops where `roi.w * max_rows < 65536` scale
+  `max_group` proportionally up to `Widest` (64). `BLOODSHOT_STRIP_PIXELS` pins row count and
+  `BLOODSHOT_BATCH_SPP` pins batch spp. Each pass writes pixel, probe, and reservoir completion
+  stamps (`generation`/`baked`/`done`). A missing or stale stamp fails the exposure, so stale
+  memory is never returned as a result.
+- **Device loss.** A lost wgpu device is abandoned rather than released in place (guarded by
+  `epoch`). Later calls can then create a new device and rebuild custom stamps for it. A loss
+  inside `wgpu-native` submit or poll can still abort the process from Rust.
+- **Sessions and regions.** Both the CPU and wgpu tracers trace true `Region` ROIs (plus the
+  denoiser margin) bit-identically to the full frame when no full-plate post effect is active.
+  Films wired through `run_live_cli`, such as `celadon`, keep the resident scene when only `.Look`,
+  `.Camera`, or `.Edit` controls change. `--session` also accepts `"strict": true` and tracks more
+  causes of staleness than upstream.
+
+| Path | Start here for |
+| --- | --- |
+| `src/linux/trace/` | The CPU tracer, which is the reference for the image. `scene.c` validates and stages packets, `bvh.c` builds the trees, `integrate.c` traces pixels, `mat_ext.c` validates and stores material extensions, `spheres.c` and `dynmesh.h` handle sphere clouds and multi-mesh pose overlays, `region.c` holds crop bounds, `pick.c` implements `--pick`, and `world.h` holds the shared types. |
+| `src/linux/trace/gpu/` | The core path tracer on wgpu. `dispatch.c` picks the backend, compiles specialized shaders, and submits bounded batches; `tile_policy.h` sizes tiles; `packet.c` packs the scene; `*.wgsl.inc` holds the compute kernels (`path`, `hit`, `film`, `spheres`). |
+| `src/linux/canvas.c` | Stages the scene and reports unsupported pass reveals. Windows mirrors this in `src/win/canvas_scene3d.h`. |
+| `src/linux/compute.c` | The wgpu device, buffers, and submission, including device loss. |
+| `src/linux/custom.c` | Custom stamps, which share that device and rebuild after device loss. |
+| `src/host/commands/session.blood` | `--session`. `session_proto.blood` parses requests, and `session_region.blood` works out regions and staleness. |
+| `src/host/ffi/pick.blood` | `--pick`, from the pixel request to the printed light shares (calling `src/linux/trace/pick.c` on Linux). |
+
+A change to a feature that both backends support needs a C and a WGSL version. Compare them by
+rendering the same still with `BLOODSHOT_TRACE=cpu` and `BLOODSHOT_TRACE=wgpu`.
+
 ### Material correspondence and tracked cloth
 
 Surface tracking and cloth playback live outside `draw` (see [cloth guide](docs/cloth.md)).

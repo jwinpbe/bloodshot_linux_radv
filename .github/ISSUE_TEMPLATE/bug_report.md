@@ -6,16 +6,19 @@ labels: bug
 ---
 
 <!--
-Security issue? Do not file it here. Use https://github.com/anomalyco/bloodshot/security/advisories/new.
-Note: Bloodshot does not accept external pull requests or code patches. Please share only the
-symptom and a minimal reproduction; do not paste patches, diffs, or proposed fixes.
+This is an unofficial fork of anomalyco/bloodshot.
+Report only problems that stock upstream does not have. Report the rest upstream.
+Security issue? Do not file it here. Read .github/SECURITY.md first.
 -->
 
 **Version**
-Output of `bloodshot --version` (and `blood --version` if building from source):
+Fork commit (`git rev-parse --short HEAD`), `blood --version`, and `bloodshot --version` if using a locally built CLI:
 
 **Platform**
-OS, architecture, GPU, and FFmpeg version (if relevant):
+OS, architecture, GPU, driver version, and FFmpeg version (if relevant):
+
+**Stock upstream**
+Does it happen on the upstream commit named in the README?
 
 **Minimal reproduction**
 ```sh
