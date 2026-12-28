@@ -600,7 +600,7 @@ const char *pt_render(Scene *s,unsigned w,unsigned h,const float *backdrop,float
   if (error) goto done;
   bool need_denoise=c[BS_CAM_DENOISE_PASSES]!=0;
   bool filter_here=need_denoise && !c[BS_CAM_HISTORY_COUNT];
-  bool need_guide=filter_here || (aov.mask&PtAovGuides)!=0;
+  bool need_guide=filter_here || (aov.mask&PtAovGuides)!=0 || (c[BS_CAM_AIR_SIGMA_S]>0 && c[BS_CAM_AIR_BILATERAL]>0);
   bool need_media=(aov.mask&PtAovMedia)!=0;
   bool need_matte=(aov.mask&PtAovMatte)!=0;
   bool need_groups=(aov.mask&PtAovLightGroups)!=0;

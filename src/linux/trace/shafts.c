@@ -3,6 +3,8 @@
 // This is a separate, half-resolution pass. Extinction on both the surface
 // estimator and the air-light connector is still evaluated at full fidelity.
 #include "air.h"
+#include "history.h"
+#include "stellar.h"
 typedef struct {
   Exposure *e;
   Lens lens;
@@ -91,36 +93,60 @@ static void shoot(void *ptr,unsigned y) {
     f->fog[i]=(V4){v.x,v.y,v.z,h.t};
   }
 }
+// Joint bilateral upsample behind one film sample, up to its own first surface.
+static V upsample(const Fog *f,Ray ray,float time,unsigned x,unsigned y,unsigned seed) {
+  const World *w=f->e->world;
+  Hit h=pt_hit(w,ray,time,Primary,0,w->c[BS_CAM_AIR_DISTANCE]);
+  V sum=rgb(0);
+  float mass=0;
+  for (int j=-2;j<=2;j++)
+    for (int i=-2;i<=2;i++) {
+    int a=(int)x/2+i,b=(int)y/2+j;
+    if (a<0 || b<0 || a>=(int)f->w || b>=(int)f->h) continue;
+    V4 value=f->fog[b*f->w+a];
+    float range=hi(.001f,.035f*h.t);
+    float k=exp2f(-.44f*(sq(a-.5f*x)+sq(b-.5f*y))-sq((h.t-value.w)/range));
+    sum+=k*value.xyz;
+    mass+=k;
+  }
+  if (mass>1.e-7f) return sum/mass;
+  Chord chord=pt_chord(w->c,ray,h.t);
+  return chord.start<chord.end ? scatter(w,ray,chord,seed) : rgb(0);
+}
+// A silhouette pixel holds two lengths of air. One central depth would lay a
+// hard, unblurred step of haze over an antialiased or moving edge, so weigh
+// both by the coverage the path itself saw.
+enum { EdgeTaps=8 };
+static V edge_air(const Fog *f,unsigned x,unsigned y) {
+  const Exposure *e=f->e;
+  const float *c=e->world->c;
+  unsigned pixel=y*e->width+x;
+  Net n={hash32(pixel+(uint32_t)c[BS_CAM_SAMPLE_TICK]*0x9e3779b9u),0,(e->control&White)!=0};
+  V sum=rgb(0);
+  for (;n.sample<EdgeTaps;n.sample++) {
+    float t=draw(n,c[BS_CAM_LENS_RADIUS] || c[BS_CAM_CLOSE_LENS_RADIUS] ? 4 : 2),u=draw(n,0),v=draw(n,1);
+    if (e->world->orbit) { u=pixel_filter(u,.4165f); v=pixel_filter(v,.4165f); }
+    Ray ray=pt_primary(pt_lens(c,t),c,x+u,y+v,e->width,e->height,n);
+    sum+=upsample(f,ray,t,x,y,hash32(pixel+n.sample*0x9e3779b9u));
+  }
+  return sum/EdgeTaps;
+}
 static void composite(void *ptr,unsigned y) {
   Fog *f=ptr;
   Exposure *e=f->e;
   const float *c=e->world->c;
   for (unsigned x=0;x<e->width;x++) {
-    V sum=rgb(0);
-    float mass=0;
+    unsigned pixel=y*e->width+x;
+    V sum;
     if (!c[BS_CAM_AIR_BILATERAL]) sum=f->fog[f->w*(y/2)+x/2].xyz;
+    else if (e->guide && e->guide[pixel].id==Mixed) sum=edge_air(f,x,y);
     else {
       Ray ray={f->lens.eye,unit(axis_ray(f->lens,x+.5f,y+.5f,e->width,e->height))};
-      Hit h=pt_hit(e->world,ray,.5f,Primary,0,c[BS_CAM_AIR_DISTANCE]);
-      for (int j=-2;j<=2;j++)
-        for (int i=-2;i<=2;i++) {
-        int a=(int)x/2+i,b=(int)y/2+j;
-        if (a<0 || b<0 || a>=(int)f->w || b>=(int)f->h) continue;
-        V4 value=f->fog[b*f->w+a];
-        float range=hi(.001f,.035f*h.t);
-        float k=exp2f(-.44f*(sq(a-.5f*x)+sq(b-.5f*y))-sq((h.t-value.w)/range));
-        sum+=k*value.xyz;
-        mass+=k;
-      }
-      if (mass>1.e-7f) sum/=mass;
-      else {
-        Chord chord=pt_chord(c,ray,h.t);
-        if (chord.start<chord.end) sum=scatter(e->world,ray,chord,hash32(y*e->width+x));
-      }
+      sum=upsample(f,ray,.5f,x,y,hash32(pixel));
     }
     V add=sum*c[BS_CAM_EXPOSURE];
-    e->output[y*e->width+x].xyz+=add;
-    if (e->media) e->media[y*e->width+x].volume+=add;
+    e->output[pixel].xyz+=add;
+    if (e->media) e->media[pixel].volume+=add;
   }
 }
 const char *pt_shafts(Exposure *e) {

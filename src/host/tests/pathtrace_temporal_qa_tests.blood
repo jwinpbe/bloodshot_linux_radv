@@ -1,0 +1,268 @@
+/// Temporal regressions at the linear plate and through the render loop: a held shot, a slow focus
+/// pull, falling snow, a lamp going out, and a cold seek against the same frame reached in order.
+namespace bloodshot
+
+priv const TQ_W: u32 = 96u32
+priv const TQ_H: u32 = 72u32
+
+/// Root mean square difference in green, clear of the frame border.
+priv fn tq_rmse(a: [f32], b: [f32]) -> f64 {
+    let sum = 0.0f64
+    let n = 0.0f64
+    for y in 16..56 {
+        for x in 16..80 {
+            let i = 4 * (y * TQ_W.to_u64() + x) + 1
+            let d = a[i].to_f64() - b[i].to_f64()
+            sum += d * d
+            n += 1.0
+        }
+    }
+    std.f64.sqrt(sum / n)
+}
+
+priv fn tq_same(a: [f32], b: [f32]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i].to_bits() != b[i].to_bits() { return false } }
+    true
+}
+
+priv fn tq_bank() -> Geometry3D {
+    let g = Geometry3D {}
+    let _ = g.add(Mesh3D.panel())
+    g
+}
+
+/// Replaces the resident bank, spheres and history, so the next trace starts cold.
+priv fn tq_evict() needs { Host } fails { Error } {
+    let g = Geometry3D {}
+    let ball = g.add(Mesh3D.sphere(0.5, 8))
+    let s = Scene3D {}
+    s.begin(dm_cam(), Trace3D { sample_key: .Some(1u64), spp: 1u32, bounces: 1u32 })
+    s.instance(ball, Transform3D {}, Material3D {})
+    let _ = trace_size(g, s, 4u32, 4u32)?
+}
+
+@derive(Copy)
+priv struct TqShot {
+    spp: u32 = 8u32
+    passes: u32 = 3u32
+    key: u64 = 7u64
+    focus: f32 = 4.0
+    strand: bool = false
+}
+
+/// A matte wall under a narrow overhead glow, noisy enough to need every filter octave.
+priv fn tq_wall(q: TqShot) -> Vec<f32> needs { Host } fails { Error } {
+    let s = Scene3D {}
+    let p = MeshId { index: 0u32 }
+    s.begin(
+        Camera3D { eye: v3(0.0, 0.0, 4.0), target: v3(0.0, 0.0, 0.0), focus_distance: q.focus, fov_y_deg: 36.0, lens_radius: 0.1 },
+        Trace3D {
+            spp: q.spp, bounces: 2u32, denoise_passes: q.passes, coverage_filter: 0.75, sample_key: .Some(q.key)
+            zenith: v3(1.0, 1.0, 1.0), dome_power: 6.0
+        },
+    )
+    s.instance(p, Transform3D.at(v3(0.0, 0.0, 0.0)).scaled(12.0, 12.0, 1.0), Material3D { albedo: v3(0.5, 0.5, 0.5), roughness: 0.9 })
+    if q.strand {
+        s.instance(p, Transform3D.at(v3(0.0, 0.0, 0.02)).scaled(0.05, 12.0, 1.0), Material3D { albedo: v3(0.03, 0.03, 0.03), roughness: 0.9 })
+    }
+    trace_size(tq_bank(), s, TQ_W, TQ_H)?
+}
+
+/// Mean depth of the dark strand below the wall beside it.
+priv fn tq_strand_depth(a: [f32]) -> f64 {
+    let sum = 0.0f64
+    for y in 16..56 {
+        let row = 4 * y * TQ_W.to_u64() + 1
+        sum += 0.5 * (a[row + 4 * 38].to_f64() + a[row + 4 * 57].to_f64()) - 0.5 * (a[row + 4 * 47].to_f64() + a[row + 4 * 48].to_f64())
+    }
+    sum / 40.0
+}
+
+test "bloodshot.gpu: a held shot repeats bit for bit and fresh noise is filtered at least fivefold" {
+    if std.os.target() != .Linux { return }
+    provide { Host } {
+        let first = tq_wall(TqShot {})?
+        tq_evict()?
+        assert tq_same(first, tq_wall(TqShot {})?)
+        let raw = tq_rmse(tq_wall(TqShot { passes: 0u32 })?, tq_wall(TqShot { passes: 0u32, key: 8u64 })?)
+        let clean = tq_rmse(first, tq_wall(TqShot { key: 8u64 })?)
+        assert raw > 0.005 && clean * 5.0 < raw
+    }
+}
+
+test "bloodshot.gpu: a slow focus pull keeps its grain step and thin dark strand within known bounds" {
+    if std.os.target() != .Linux { return }
+    provide { Host, std.sys.SystemStdio } {
+        // Past .45 px of defocus the last pass swaps the surface filter for aperture reconstruction,
+        // so residual grain steps up 1.8 to 2.1 times between 4.75 and 4.8. Fading between the two
+        // removes the step but blurs soft surfaces in a real film, so only bound it here.
+        let truth = tq_wall(TqShot { spp: 1024u32, passes: 0u32, key: 3u64 })?
+        for passes in [2u32, 3u32] {
+            let before = tq_rmse(tq_wall(TqShot { passes, focus: 4.75 })?, truth)
+            let after = tq_rmse(tq_wall(TqShot { passes, focus: 4.8 })?, truth)
+            std.sys.Stdio.eprintln("focus pull, $passes passes: RMSE $before -> $after")
+            assert after < before * 2.3
+        }
+        // Silhouette reconstruction has an absolute range floor, so a dim strand keeps about 70%.
+        for focus in [4.0f32, 4.8, 5.5, 8.0] {
+            let crisp = tq_strand_depth(tq_wall(TqShot { spp: 1024u32, passes: 0u32, focus, strand: true })?)
+            let kept = tq_strand_depth(tq_wall(TqShot { spp: 32u32, focus, strand: true })?)
+            std.sys.Stdio.eprintln("strand at focus $focus: kept ${kept / crisp}")
+            assert crisp > 0.0 && kept > crisp * 0.65 && kept < crisp * 1.15
+        }
+    }
+}
+
+/// Overlapping pale near flakes and dark far ones, in one cloud or one cloud per depth.
+priv fn tq_snow(tick: u64, q: TqShot, split: bool, temporal: bool) -> Scene3D {
+    let s = Scene3D {}
+    let t = Trace3D {
+        spp: q.spp, bounces: 2u32, denoise_passes: q.passes, coverage_filter: 0.75, sample_key: .Some(q.key)
+        zenith: v3(1.0, 1.0, 1.0), dome_power: 3.0
+    }
+    if temporal { t.temporal = .Some(Temporal3D { frame: tick }) }
+    s.begin(Camera3D { eye: v3(0.0, 0.0, 4.0), target: v3(0.0, 0.0, 0.0), focus_distance: 4.0, fov_y_deg: 36.0 }, t)
+    s.instance(MeshId { index: 0u32 }, Transform3D.at(v3(0.0, 0.0, -1.0)).scaled(12.0, 12.0, 1.0), Material3D { albedo: v3(0.1, 0.12, 0.2), roughness: 0.9 })
+    let near = SphereCloud3D {}
+    let far = SphereCloud3D {}
+    for i in 0..260 {
+        let a = i.to_f32()
+        let front = i % 2 == 0
+        let d = Droplet {
+            pos: v3(std.f32.sin(a * 12.9898) * 1.7, std.f32.sin(a * 78.233) * 1.3 - 0.03 * tick.to_f32(), if front { 0.5f32 } else { -0.5f32 })
+            radius: 0.09, tint: if front { v3(0.9, 0.9, 0.9) } else { v3(0.15, 0.2, 0.4) }
+        }
+        if front || !split { near.push_droplet(d) } else { far.push_droplet(d) }
+    }
+    let m = Material3D { albedo: v3(0.9, 0.9, 0.9), roughness: 0.8 }
+    s.sphere_cloud(near, Transform3D {}, m)
+    if split { s.sphere_cloud(far, Transform3D {}, m) }
+    s
+}
+
+priv fn tq_snow_history(tick: u64) -> Vec<f32> needs { Host } fails { Error } {
+    let q = TqShot {}
+    let s = tq_snow(tick, q, false, true)
+    for age in 1..=tick { assert append_previous(mut s, tq_snow(tick - age, q, false, true)) }
+    sp_trace_size(tq_bank(), s, TQ_W, TQ_H)?
+}
+
+test "bloodshot.gpu: falling snow shares one cloud without bleeding between flakes or remembering past positions" {
+    if std.os.target() != .Linux { return }
+    provide { Host, std.sys.SystemStdio } {
+        let g = tq_bank()
+        let q = TqShot {}
+        let truth = sp_trace_size(g, tq_snow(0, TqShot { spp: 1024u32, passes: 0u32, key: 3u64 }, false, false), TQ_W, TQ_H)?
+        let one = tq_rmse(sp_trace_size(g, tq_snow(0, q, false, false), TQ_W, TQ_H)?, truth)
+        let two = tq_rmse(sp_trace_size(g, tq_snow(0, q, true, false), TQ_W, TQ_H)?, truth)
+        std.sys.Stdio.eprintln("snow: RMSE one cloud $one, split by depth $two")
+        assert one < two * 1.1
+        let last: Vec<f32> = []
+        for tick in 0..=4 { last = tq_snow_history(tick)? }
+        tq_evict()?
+        assert tq_same(last, tq_snow_history(4)?)
+    }
+}
+
+/// An emissive wick over a wall. It is lit through frame 5 and dead from frame 6.
+priv fn tq_lamp(frame: u64, spp: u32, temporal: bool) -> Scene3D {
+    let s = Scene3D {}
+    let q = Trace3D { spp, bounces: 3u32, denoise_passes: 1u32, sample_key: .Some(frame), environment: v3(0.02, 0.03, 0.06) }
+    if temporal { q.temporal = .Some(Temporal3D { frame }) }
+    s.begin(Camera3D { eye: v3(0.0, 0.0, 4.0), target: v3(0.0, 0.0, 0.0), focus_distance: 4.0, fov_y_deg: 36.0 }, q)
+    let p = MeshId { index: 0u32 }
+    let glow = if frame < 6 { v3(8.0, 4.0, 1.0) } else { v3(0.0, 0.0, 0.0) }
+    s.instance(p, Transform3D.at(v3(0.0, 0.0, -1.0)).scaled(12.0, 12.0, 1.0), Material3D { albedo: v3(0.5, 0.5, 0.5), roughness: 0.9 })
+    s.instance(p, Transform3D.at(v3(0.0, 0.0, 0.0)).scaled(0.6, 0.6, 1.0), Material3D { albedo: v3(0.1, 0.1, 0.1), emission: glow })
+    s
+}
+
+priv fn tq_red(a: [f32]) -> f64 {
+    let sum = 0.0f64
+    for i in 0..a.len() / 4 { sum += a[4 * i].to_f64() }
+    sum
+}
+
+test "bloodshot.gpu: a lamp goes out on its own frame without a ghost, a lag or a second flash" {
+    if std.os.target() != .Linux { return }
+    provide { Host, std.sys.SystemStdio } {
+        let g = tq_bank()
+        for frame in 5..9 {
+            let truth = trace_size(g, tq_lamp(frame, 1024u32, false), TQ_W, TQ_H)?
+            let shot = tq_lamp(frame, 16u32, true)
+            for age in 1..=frame { assert append_previous(mut shot, tq_lamp(frame - age, 16u32, true)) }
+            let ratio = tq_red(trace_size(g, shot, TQ_W, TQ_H)?) / tq_red(truth)
+            std.sys.Stdio.eprintln("lamp frame $frame: light against reference $ratio")
+            assert ratio > 0.98 && ratio < 1.02
+        }
+    }
+}
+
+@derive(Copy)
+priv struct TqSeekRig {
+    wall: MeshId
+    cloth: DynamicMesh3D
+    src: WaveGridSource
+}
+
+impl Painter for TqSeekRig {
+    /// Cloth moves on frames 1 to 3 alone, then snow on frames 4 and 5 alone. The rest hold.
+    fn draw(r: TqSeekRig, sample: Sample, mut stage: Stage, mut v: ui.View<PreviewMsg>) {
+        let f = ns_to_frame(sample.t_ns, dm_spec(64u32, 48u32).fps)
+        let sway = std.num.min<u64>(f, 3)
+        let fall = std.num.clamp<u64>(f, 3, 5) - 3
+        stage.scene3d.begin(dm_cam(), Trace3D { sample_key: .Some(7u64), spp: 4u32, bounces: 2u32, denoise_passes: 2u32, environment: v3(0.4, 0.5, 0.6) })
+        stage.scene3d.instance(r.wall, Transform3D.at(v3(0.0, 0.0, -0.6)).scaled(4.0, 4.0, 1.0), Material3D { albedo: v3(0.1, 0.1, 0.4) })
+        stage.scene3d.dynamic_instance(r.cloth, r.src, sway * (NS_PER_S / 5), Transform3D {}, Material3D { emission: v3(1.0, 0.05, 0.02) })
+        let snow = SphereCloud3D {}
+        for i in 0..12 {
+            snow.push(v3(i.to_f32() * 0.15 - 0.8, 0.5 - 0.1 * fall.to_f32() - 0.07 * (i % 5).to_f32(), 0.4), 0.04)
+        }
+        stage.scene3d.sphere_cloud(snow, Transform3D {}, Material3D { albedo: v3(0.9, 0.9, 0.9) })
+    }
+}
+
+test "bloodshot.gpu: every frame reached in order equals its cold seek, and only held frames repeat" {
+    if std.os.target() != .Linux { return }
+    provide { Host, ui.WindowHost } {
+        let bank = Geometry3D {}
+        let wall = bank.add(Mesh3D.panel())
+        let cloth = bank.add_dynamic_mesh(dm_grid_mesh(20, 20, 0.9, 0.7), false)?
+        let sc = Scene<TqSeekRig> {
+            title: "TemporalQa", spec: dm_spec(64u32, 48u32), duration_ns: NS_PER_S
+            tl: CompiledTimeline { tracks: [], segs: [], beats: [], duration_ns: NS_PER_S }
+            geometry: move bank
+            rig: TqSeekRig { wall, cloth, src: WaveGridSource { nx: 20, ny: 20, width: 0.9, height: 0.7 } }
+            audio: []
+        }
+        let one = SubSamples(1u8)
+        let blur = BlurConfig { mode: .Fixed { samples: one }, kernel: .Hann, dither: false }
+        let size = sc.spec.frame_bytes()
+        let sh = open_headless_for(sc.spec, sc.title, sc.fonts, sc.images)?
+        defer sh.close()
+        let h = EvalHarness.new(sc)
+        let lx = PostScratch.new()
+        let prev: Option<FrameHash> = .None
+        let plate = std.buf.filled<u8>(size, 0u8)
+        let ordered: Vec<Vec<u8>> = []
+        for frame in 0..8 {
+            let hit = render_frame_gpu(sc, FrameRenderSpec { output: sc.spec, frame, n_sub: one, blur }, mut sh, mut h, mut lx, mut prev)?
+            // Submitted cloth is never deduplicated, so a repeat may only follow a true hold.
+            assert !hit || frame > 5
+            if !hit {
+                let dst = std.buf.slice_mut<u8>(mut plate, 0, size)
+                canvas_read_into(sc.spec, mut dst)?
+            }
+            ordered.push(std.buf.slice<u8>(plate, 0, size).to_vec())
+            if frame > 0 { assert (dm_diff_bytes(ordered[frame], ordered[frame - 1], size) == 0) == (frame > 5) }
+        }
+        for frame in [5u64, 2, 7, 0, 4] {
+            tq_evict()?
+            let cold_h = EvalHarness.new(sc)
+            let cold_lx = PostScratch.new()
+            let cold = dm_render_one(sc, frame, mut sh, mut cold_h, mut cold_lx)?
+            assert dm_diff_bytes(cold, ordered[frame], size) == 0
+        }
+    }
+}

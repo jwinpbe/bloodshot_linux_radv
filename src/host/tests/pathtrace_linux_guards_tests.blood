@@ -1,0 +1,81 @@
+/// Explicit refusals off macOS for features neither Linux backend shades:
+/// active `pass_reveal`, raw `DRAW_KIND_LENS`, `sun_caustics` with photons,
+/// `trace_detail == 2`, and `temporal_merge > 0`.
+namespace bloodshot
+
+priv fn guard_camera() -> Camera3D {
+    Camera3D { eye: v3(0.0, 0.0, 3.0), target: v3(0.0, 0.0, 0.0), focus_distance: 3.0, fov_y_deg: 45.0 }
+}
+
+priv fn guard_reason(cam: Camera3D, q: Trace3D) -> str needs { Host } {
+    let g = Geometry3D {}
+    let panel = g.add(Mesh3D.panel())
+    let s = Scene3D {}
+    s.begin(cam, q)
+    s.directional(panel, v3(0.0, -1.0, -0.5), 1.0, v3(1.0, 1.0, 1.0))
+    s.instance(panel, Transform3D {}, Material3D {})
+    try {
+        let _ = trace_size(g, s, 4u32, 4u32)?
+        ""
+    } catch { Error { detail, .. } => detail.clone() }
+}
+
+test "bloodshot: active pass_reveal is refused off macOS while empty passes" {
+    if std.os.target() is .MacOs { return }
+    provide { Host } {
+        let g = Geometry3D {}
+        let panel = g.add(Mesh3D.panel())
+        let s = Scene3D {}
+        s.begin(guard_camera(), Trace3D { sample_key: .Some(1u64), spp: 1u32, bounces: 1u32, denoise_passes: 0u32 })
+        s.instance(panel, Transform3D {}, Material3D {})
+        let n = 4u64 * 4u64 * 4
+        let pixels = std.buf.filled<f32>(n, 0.0)
+        let out = std.buf.slice_mut<f32>(mut pixels, 0, n)
+        assert Host.pathtrace_linear_reveal(g.vertices, g.indices, g.spans, g.maps, s.params, [], 4u32, 4u32, mut out) == 1
+        assert Host.canvas_pass_reveal([]) == 1
+        let active: [f32; 20] = [0.0; 20]
+        assert Host.canvas_pass_reveal(active) == 0
+        assert host_err_text(HostErrorChannel.Canvas, "").contains("pass_reveal requires MetalRT")
+        assert Host.pathtrace_linear_reveal(g.vertices, g.indices, g.spans, g.maps, s.params, active, 4u32, 4u32, mut out) == 0
+        assert host_err_text(HostErrorChannel.Canvas, "").contains("pass_reveal requires MetalRT")
+    }
+}
+
+test "bloodshot: raw DRAW_KIND_LENS and sun_caustics with photons are refused off macOS" {
+    if std.os.target() is .MacOs { return }
+    provide { Host } {
+        let cam = guard_camera()
+        assert guard_reason(cam, Trace3D { sun_caustics: true }) == ""
+        assert guard_reason(cam, Trace3D { sun_caustics: true, photons: 1024u32 }).contains("sun_caustics requires MetalRT")
+
+        let g = Geometry3D {}
+        let panel = g.add(Mesh3D.panel())
+        let s = Scene3D {}
+        s.begin(cam, Trace3D { sample_key: .Some(1u64), spp: 1u32, bounces: 1u32, denoise_passes: 0u32 })
+        s.instance(panel, Transform3D {}, Material3D {})
+        let lens_base = s.params.len() - INST_WORDS
+        s.params[lens_base + INST_KIND] = DRAW_KIND_LENS
+        let lens_err = try {
+            let _ = trace_size(g, s, 4u32, 4u32)?
+            ""
+        } catch { Error { detail, .. } => detail.clone() }
+        assert lens_err.contains("tilt and shift require MetalRT")
+    }
+}
+
+priv fn guard_capture_reason(spec: CanvasSpec) -> str needs { ui.WindowHost, Host } {
+    try {
+        let _ = film_scene3d_frame(spec, bloodshot.gpu.CinemaGrade.studio_neutral())?
+        ""
+    } catch { Error { detail, .. } => detail.clone() }
+}
+
+test "bloodshot.gpu: trace_detail 2 and temporal_merge are refused off macOS" {
+    if std.os.target() is .MacOs { return }
+    provide { ui.WindowHost, Host } {
+        let spec = CanvasSpec { width_px: EvenPx(16u32), height_px: EvenPx(16u32), scale: .OneX, ..CanvasSpec.hd1080p60() }
+        assert guard_capture_reason(spec) == ""
+        assert guard_capture_reason(CanvasSpec { trace_detail: 2u32, ..spec }).contains("trace_detail 2 requires MetalRT")
+        assert guard_capture_reason(CanvasSpec { temporal_merge: 1u8, ..spec }).contains("temporal_merge requires MetalRT")
+    }
+}

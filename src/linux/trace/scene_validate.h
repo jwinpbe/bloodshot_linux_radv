@@ -16,6 +16,8 @@ static bool mat_fail(char *reason, size_t cap, const char *fmt, ...) {
 }
 bool pt_material_validate(const Material *m, char *reason, size_t cap) {
   float kind=m->finish.w;
+  if (kind==BS_DRAW_LENS)
+    return mat_fail(reason,cap,"cats_eye, anamorphic_squeeze, tilt and shift require MetalRT on macOS");
   if (!integer(kind,BS_DRAW_KIND_MIN,BS_DRAW_KIND_MAX))
     return mat_fail(reason,cap,"kind=%g out of integer [%d, %d]",kind,BS_DRAW_KIND_MIN,BS_DRAW_KIND_MAX);
   float alpha_bind=pt_alpha_binding(m);

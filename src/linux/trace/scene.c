@@ -196,6 +196,8 @@ const char *pt_prepare(Scene *s,Input in,const Patch *pose,unsigned control) {
       if (!m.finish.w && !integer(m.close_x.w,0,4)) return "invalid Scene3D fire material";
       if (!m.finish.w && m.close_x.w==4 && (s->bank.meshes[(unsigned)q[BS_DRAW_MESH_SLOT]].span.count&PaintBit))
         return "Scene3D burning foliage requires unpainted blades";
+      if (m.finish.w==BS_DRAW_DIRECTIONAL && m.lamp.z && c[BS_CAM_PHOTONS])
+        return "Trace3D.sun_caustics requires MetalRT on macOS";
       if (m.finish.w==BS_DRAW_CONTACT_SHADOWS) {
         if (contact || m.cone.x<=0 || m.cone.y!=sat(m.cone.y)) return "invalid Scene3D contact shadow";
         contact=true;

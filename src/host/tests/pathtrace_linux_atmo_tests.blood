@@ -1,0 +1,243 @@
+/// Depth through air on Linux: three wooded ridges at 8, 35 and 110 m receding into `Fog`, and a
+/// handbill crossing bright sky and dark leaves in `Air3D`. Every expected value is Beer-Lambert
+/// extinction plus closed-form in-scatter, evaluated here rather than read back from the tracer.
+namespace bloodshot
+
+priv const ATMO_W: u64 = 96
+priv const ATMO_H: u64 = 64
+priv const ATMO_EYE_Y: f32 = 1.6
+priv const ATMO_FOV: f32 = 30.0
+priv const ATMO_SKY: V3 = V3 { x: 0.9, y: 1.0, z: 1.2 }
+priv const ATMO_FOG: V3 = V3 { x: 0.70, y: 0.62, z: 0.50 }
+priv const ATMO_DEPTH: [f32; 3] = [8.0, 35.0, 110.0]
+priv const ATMO_CREST: [f32; 3] = [-0.13, 0.0, 0.12]
+
+/// Crest height of ridge `k` at world `x`: jagged tree tops, linear between vertices.
+priv fn atmo_crest(k: u64, x: f32) -> f32 {
+    let z = ATMO_DEPTH[k]
+    let at = 40.0 * (x / z + 1.0)
+    let i = std.f32.floor(at)
+    let a = atmo_hash(i.to_i64().to_u64() + 97 * k)
+    let b = atmo_hash((i.to_i64() + 1).to_u64() + 97 * k)
+    ATMO_EYE_Y + z * (ATMO_CREST[k] + 0.03 * (a + (b - a) * (at - i)))
+}
+
+/// Repeatable noise in `[0, 1)`.
+priv fn atmo_hash(i: u64) -> f32 { fract01(std.f32.sin(12.9898 * (i.to_f32() + 1.0)) * 437.5453) }
+
+priv fn atmo_ridge(k: u64) -> Mesh3D {
+    let m = Mesh3D {}
+    let z = ATMO_DEPTH[k]
+    for i in 0..81 {
+        let x = z * (i.to_f32() / 40.0 - 1.0)
+        let top = atmo_crest(k, x + 0.0001 * z)
+        m.vertex(v3(x, ATMO_EYE_Y - 0.6 * z, -z), v3(0.0, 0.0, 1.0), i.to_f32() / 80.0, 0.0)
+        m.vertex(v3(x, top, -z), v3(0.0, 0.0, 1.0), i.to_f32() / 80.0, 0.5)
+        if i > 0 {
+            let a = 2 * (i - 1)
+            m.triangle(a, a + 2, a + 1)
+            m.triangle(a + 1, a + 2, a + 3)
+        }
+    }
+    m
+}
+
+/// Unit view ray through film position `(px, py)` of the ridge camera.
+priv fn atmo_ray(px: f32, py: f32) -> V3 {
+    let s = std.f32.tan(ATMO_FOV * std.f32.PI / 360.0) / ATMO_H.to_f32()
+    v3((2.0 * px - ATMO_W.to_f32()) * s, (ATMO_H.to_f32() - 2.0 * py) * s, -1.0).unit()
+}
+
+/// Ridge under a film position; 3 is open sky.
+priv fn atmo_layer(px: f32, py: f32) -> u64 {
+    let d = atmo_ray(px, py)
+    for k in 0..3 {
+        let t = -ATMO_DEPTH[k] / d.z
+        if ATMO_EYE_Y + t * d.y < atmo_crest(k, t * d.x) { return k }
+    }
+    3
+}
+
+/// Ridge wholly covering the 5x5 pixels around `(x, y)`, else 4.
+priv fn atmo_interior(x: u64, y: u64) -> u64 {
+    if x < 3 || y < 3 || x + 3 >= ATMO_W || y + 3 >= ATMO_H { return 4 }
+    let k = atmo_layer(x.to_f32() + 0.5, y.to_f32() + 0.5)
+    for j in 0..6 {
+        for i in 0..6 {
+            if atmo_layer(x.to_f32() - 2.0 + i.to_f32(), y.to_f32() - 2.0 + j.to_f32()) != k { return 4 }
+        }
+    }
+    k
+}
+
+/// Optical depth of height fog between the eye and distance `t` along `d`, by Simpson's rule.
+priv fn atmo_tau(fog: Fog, d: V3, t: f32) -> f64 {
+    let a = fog.start_m.to_f64()
+    if t.to_f64() <= a { return 0.0 }
+    let h = (t.to_f64() - a) / 256.0
+    let sum = 0.0f64
+    for i in 0..257 {
+        let y = ATMO_EYE_Y.to_f64() + (a + h * i.to_f64()) * d.y.to_f64() - fog.base_y.to_f64()
+        let w = if i == 0 || i == 256 { 1.0f64 } else if i % 2 == 1 { 4.0f64 } else { 2.0f64 }
+        sum += w * std.f64.exp(-fog.height_falloff.to_f64() * y)
+    }
+    fog.density.to_f64() * sum * h / 3.0
+}
+
+priv fn atmo_fog() -> Fog {
+    Fog { density: 0.016, height_falloff: 0.03, start_m: 3.5, color: ATMO_FOG }
+}
+
+/// Leaves and the gaps between them: many pigments under one mesh, so one denoiser label.
+priv fn atmo_leaves(mut g: Geometry3D) -> Material3D fails { Error } {
+    let rgba: Vec<u8> = []
+    for i in 0..16384u64 {
+        let tone = (88.0 + 60.0 * atmo_hash(i)).to_u8()
+        for c in 0..4 { rgba.push(if c == 3 { 255u8 } else { tone }) }
+    }
+    Material3D {
+        albedo: v3(0.8, 0.9, 0.6), albedo_map: g.image(256u32, 64u32, rgba.view_of())?, roughness: 1.0, base_ior: 1.0
+    }
+}
+
+/// The three ridges under open sky.
+priv fn render_ridges(fog: Fog, spp: u32, passes: u32) -> Vec<f32> needs { Host } fails { Error } {
+    let g = Geometry3D {}
+    let leaves = atmo_leaves(mut g)?
+    let s = Scene3D {}
+    s.begin(Camera3D { eye: v3(0.0, ATMO_EYE_Y, 0.0), target: v3(0.0, ATMO_EYE_Y, -1.0), focus_distance: 10.0, fov_y_deg: ATMO_FOV },
+        Trace3D {
+            sample_key: .Some(11u64), spp, bounces: 2u32, firefly_limit: 0.0, environment: ATMO_SKY, fog
+            denoise_passes: passes, coverage_filter: if passes == 0u32 { 0.0 } else { 0.6 }
+        })
+    for k in 0..3 {
+        s.instance(g.add(atmo_ridge(k)), Transform3D {}, leaves)
+    }
+    trace_size(g, s, ATMO_W.to_u32(), ATMO_H.to_u32())?
+}
+
+test "bloodshot.gpu: denoising keeps leaf contrast at the fogged Beer-Lambert level" {
+    if std.os.target_os() == 1u8 { return }
+    provide { Host, std.sys.SystemStdio } {
+        let truth = render_ridges(Fog {}, 1024u32, 0u32)?
+        let clear = render_ridges(Fog {}, 16u32, 3u32)?
+        let hazy = render_ridges(atmo_fog(), 16u32, 3u32)?
+        for k in 0..3 {
+            // Regress each plate on the clear truth: the slope is the leaf contrast that survives.
+            let n = 0.0f64
+            let sx = 0.0f64
+            let sxx = 0.0f64
+            let sc = 0.0f64
+            let sxc = 0.0f64
+            let sh = 0.0f64
+            let sxh = 0.0f64
+            let err = 0.0f64
+            for y in 0..ATMO_H {
+                for x in 0..ATMO_W {
+                    if atmo_interior(x, y) != k { continue }
+                    let d = atmo_ray(x.to_f32() + 0.5, y.to_f32() + 0.5)
+                    let trans = std.f64.exp(-atmo_tau(atmo_fog(), d, -ATMO_DEPTH[k] / d.z))
+                    let o = 4 * (y * ATMO_W + x)
+                    let l = truth[o].to_f64()
+                    let veil = ATMO_FOG.x.to_f64() * (1.0 - trans)
+                    // Undo the fog analytically, so a right answer regresses to the clear plate.
+                    let h = (hazy[o].to_f64() - veil) / trans
+                    n += 1.0
+                    sx += l
+                    sxx += l * l
+                    sc += clear[o].to_f64()
+                    sxc += l * clear[o].to_f64()
+                    sh += h
+                    sxh += l * h
+                    err += (hazy[o].to_f64() - l * trans - veil) * (hazy[o].to_f64() - l * trans - veil)
+                }
+            }
+            let var = sxx - sx * sx / n
+            let gain_clear = (sxc - sx * sc / n) / var
+            let gain_hazy = (sxh - sx * sh / n) / var
+            let rmse = std.f64.sqrt(err / n)
+            std.sys.Stdio.eprintln("fog denoise: layer=$k contrast clear=$gain_clear hazy=$gain_hazy rmse=$rmse")
+            assert std.f64.abs(gain_hazy - gain_clear) < 0.05
+            assert rmse < 0.004
+        }
+    }
+}
+
+priv fn render_mist_wall(spp: u32, passes: u32) -> Vec<f32> needs { Host } fails { Error } {
+    let g = Geometry3D {}
+    let leaves = atmo_leaves(mut g)?
+    let panel = g.add(Mesh3D.panel())
+    let s = Scene3D {}
+    s.begin(Camera3D { eye: v3(0.0, 0.0, 0.0), target: v3(0.0, 0.0, -1.0), focus_distance: 8.0, fov_y_deg: ATMO_FOV },
+        Trace3D { sample_key: .Some(11u64), spp, bounces: 2u32, firefly_limit: 0.0, environment: ATMO_SKY, denoise_passes: passes })
+    s.instance(panel, Transform3D.at(v3(0.0, 0.0, -8.0)).scaled(16.0, 16.0, 1.0), leaves)
+    s.mist(panel, Transform3D.at(v3(0.0, 0.0, -4.0)).scaled(12.0, 12.0, 1.0),
+        Mist3D { extinction: v3(1.2, 1.2, 1.2), source: ATMO_FOG })
+    trace_size(g, s, ATMO_W.to_u32(), ATMO_H.to_u32())?
+}
+
+test "bloodshot.gpu: denoising does not print leaf pigment onto Mist3D light" {
+    if std.os.target_os() == 1u8 { return }
+    provide { Host, std.sys.SystemStdio } {
+        let truth = render_mist_wall(256u32, 0u32)?
+        let smooth = render_mist_wall(16u32, 3u32)?
+        let rmse = parity_rmse_roi(truth.view_of(), smooth.view_of(), ATMO_W, 8u64)
+        std.sys.Stdio.eprintln("mist denoise: rmse=$rmse")
+        assert rmse < 0.002
+    }
+}
+
+/// The 0.5 by 0.9 m handbill, 3 m from the lens and centred at world `x`.
+priv fn atmo_bill(x: f32) -> Transform3D { Transform3D.at(v3(x, ATMO_EYE_Y + 0.1, -3.0)).scaled(0.5, 0.9, 1.0) }
+
+/// Air light alone: black ridges, black handbill, no environment. The bill travels `slide`
+/// metres over the shutter; `scale` supersamples the plate.
+priv fn render_air_bill(at: f32, slide: f32, scale: u64) -> Vec<f32> needs { Host } fails { Error } {
+    let g = Geometry3D {}
+    let panel = g.add(Mesh3D.panel())
+    let s = Scene3D {}
+    s.begin(Camera3D { eye: v3(0.0, ATMO_EYE_Y, 0.0), target: v3(0.0, ATMO_EYE_Y, -1.0), focus_distance: 10.0, fov_y_deg: ATMO_FOV },
+        Trace3D {
+            sample_key: .Some(11u64), spp: if scale == 1 { 32u32 } else { 1u32 }, bounces: 1u32, firefly_limit: 0.0
+            air: Air3D { sigma_s: 0.02, g: 0.35, distance: 40.0, steps: 32u32 }
+        })
+    let black = Material3D { albedo: v3(0.0, 0.0, 0.0), roughness: 1.0, base_ior: 1.0 }
+    for k in 0..3 { s.instance(g.add(atmo_ridge(k)), Transform3D {}, black) }
+    s.moving_instance(panel, atmo_bill(at - 0.5 * slide), atmo_bill(at + 0.5 * slide), black)
+    s.directional(panel, v3(0.6, -0.5, -0.7).unit(), 0.0, v3(12.0, 10.0, 8.0))
+    trace_size(g, s, (ATMO_W * scale).to_u32(), (ATMO_H * scale).to_u32())?
+}
+
+test "bloodshot.gpu: Air3D haze follows the coverage of a still and a moving handbill edge" {
+    if std.os.target_os() == 1u8 { return }
+    provide { Host, std.sys.SystemStdio } {
+        for slide in [0.0f32, 0.1f32, 0.3f32] {
+            let got = render_air_bill(0.11, slide, 1)?
+            // Reference: 16 film samples a pixel at up to eight shutter instants, each held still.
+            let want: Vec<f64> = Vec.filled(ATMO_W * ATMO_H, 0.0f64)
+            let taps = if slide == 0.0 { 1u64 } else { 8u64 }
+            for j in 0..taps {
+                let at = 0.11 + slide * ((j.to_f32() + 0.5) / taps.to_f32() - 0.5)
+                let fine = render_air_bill(at, 0.0, 4)?
+                for y in 0..(4 * ATMO_H) {
+                    for x in 0..(4 * ATMO_W) {
+                        want[(y / 4) * ATMO_W + x / 4] += fine[4 * (y * 4 * ATMO_W + x)].to_f64() / (16.0 * taps.to_f64())
+                    }
+                }
+            }
+            let sum = 0.0f64
+            let worst = 0.0f64
+            let sky = 0.0f64
+            for i in 0..want.len() {
+                let e = std.f64.abs(got[4 * i].to_f64() - want[i])
+                worst = std.num.max<f64>(worst, e)
+                sky = std.num.max<f64>(sky, want[i])
+                sum += e * e
+            }
+            let rmse = std.f64.sqrt(sum / want.len().to_f64())
+            std.sys.Stdio.eprintln("air edge: slide=$slide sky=$sky rmse=$rmse worst=$worst")
+            assert rmse < 0.003
+            assert worst < 0.3 * sky
+        }
+    }
+}
