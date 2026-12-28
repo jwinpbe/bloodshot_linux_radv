@@ -238,6 +238,7 @@ void pt_filter(const Exposure *e,V4 *tmp) {
   size_t n=(size_t)e->width*e->height;
   unsigned passes=(unsigned)e->world->c[BS_CAM_DENOISE_PASSES];
   bool split=e->has_glossy && e->glossy!=NULL;
+  if (!pt_covers(e->roi,e->width,e->height)) memset(tmp,0,(split ? 2u : 1u)*n*sizeof(V4));
   V4 *from=e->output,*to=tmp;
   V4 *gfrom=split ? e->glossy : NULL,*gto=split ? tmp+n : NULL;
   for (unsigned j=0;j<passes;j++) {

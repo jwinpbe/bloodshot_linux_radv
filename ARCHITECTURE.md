@@ -32,12 +32,12 @@ core  <  scene  <  verify  <  host  <  leaf
 |---|---|---|
 | `core` | `src/core/`, `src/core/math/`, `src/core/anim/` | Time (`Fps`, `Span`, `Stagger`), `CompiledTimeline`, `Ease`, springs, `Seq`/`Prop`, `ReelPlan`, `BeatGrid`, linear algebra/L-BFGS-B/rationals, temporal keyframes |
 | | `src/core/color/`, `src/core/noise/`, `src/core/space/` | Color transforms, procedural noise fields, and 3D layer-space transforms |
-| | `src/geometry/mesh/`, `src/geometry/io/`, `src/geometry/sdf/` | Procedural meshes, splines, KD-tree, OBJ/glTF/GLB I/O, and dense/sparse SDF meshing |
+| | `src/geometry/mesh/`, `src/geometry/io/`, `src/geometry/sdf/`, `src/geometry/svg/` | Procedural meshes, splines, KD-tree, OBJ/glTF/GLB I/O, dense/sparse SDF meshing, and reusable SVG path geometry |
 | | `src/shading/materials/`, `src/shading/texture/`, `src/shading/grade/`, `src/shading/stamps/` | `Material3D` and `pkg/materials` adapter, 2D/3D textures, `CinemaGrade`, `ShaderKind`, `Surface`, `InkWater`, and custom shader stamps |
 | | `src/scene/`, `src/scene/assembly/`, `src/scene/camera/` | `Scene3D` and ABI packets, lighting/daylight/IES, budgets, `bloodshot.shot` 3D assembly DSL, and 3D cameras |
 | | `src/character/rig/`, `src/character/solve/`, `src/character/motion/`, `src/character/mesh/`, `src/character/eval/` | 2D/3D rigs, visemes, skeletal solvers, locomotion/dynamics, skinning/BVH, and evaluation benchmarks |
 | | `src/sim/fracture/`, `src/sim/pyro/`, `src/sim/organic/`, `src/stage/layer/` | Fracture/glass-chip, plume/cryo/ember/discharge, and groom/growth geometry/descriptors (referenced by `src/scene/`), plus plain-data `LayerTransform`/`LAYER_MAX`/`LensCard` specs |
-| `scene` | `src/sim/`, `src/sim/fluid/`, `src/sim/impact/`, `src/sim/liquid/`, `src/sim/waves/`, `src/sim/mpm/`, `src/sim/river/`, `src/sim/particles/`, `src/sim/rigid/`, `src/sim/deform/`, `src/sim/xpbd/` | Cloth/terrain/sand slopes/surface marks, fluid/wet-film, splash-impact crown, narrow-band APIC 3D liquid, FFT ocean/iWave/rivulets, unified MLS-MPM (sand/snow/mud/elastic), river/watershed, stateless particles and dust billows, rigid-body/vehicle, plastic-yield crumple, and unified small-steps XPBD (cloth/softbody/rod) solvers |
+| `scene` | `src/sim/`, `src/sim/fluid/`, `src/sim/impact/`, `src/sim/liquid/`, `src/sim/waves/`, `src/sim/mpm/`, `src/sim/river/`, `src/sim/particles/`, `src/sim/rigid/`, `src/sim/deform/`, `src/sim/xpbd/`, `src/sim/avbd/` | Cloth/terrain/sand slopes/surface marks, fluid/wet-film, splash-impact crown, narrow-band APIC 3D liquid, FFT ocean/iWave/rivulets, unified MLS-MPM (sand/snow/mud/elastic), river/watershed, stateless particles and dust billows, rigid-body/vehicle, plastic-yield crumple, unified small-steps XPBD (cloth/softbody/rod), and coupled CPU AVBD cloth solvers |
 | | `src/stage/`, `src/stage/camera/`, `src/stage/text/`, `src/stage/shape/` | `Stage`, `Scene`, frame evaluation, 2.5D `CameraRig`/`LensPose`, typography and metrics, and vector shapes |
 | | `src/stage/effects/`, `src/stage/transitions/`, `src/stage/kit/`, `src/stage/comp/`, `src/stage/tracking/` | Layer effects, transitions/impulses, screen-life kit (including `audio_draw`), compositions, and CPU tracking |
 | | `src/audio/`, `src/edit/` | WAV/BS.1770-4 facade (`pkg/audio`), `SampleKit`, `MixGraph`, `Ensemble`, analysis, and NLE edit sequences |
@@ -406,21 +406,22 @@ in every host together.
 - **Device loss.** A lost wgpu device is abandoned rather than released in place (guarded by
   `epoch`). Later calls can then create a new device and rebuild custom stamps for it. A loss
   inside `wgpu-native` submit or poll can still abort the process from Rust.
-- **Sessions and regions.** Both the CPU and wgpu tracers trace true `Region` ROIs (plus the
-  denoiser margin) bit-identically to the full frame when no full-plate post effect is active.
+- **Sessions and regions.** `--pick` and CPU `--crop` come from upstream. This fork extends true
+  `Region` ROIs (plus the denoiser margin) to `wgpu` and photon-caustic renders, bit-identical to
+  the full frame when no full-plate post effect is active.
   Films wired through `run_live_cli`, such as `celadon`, keep the resident scene when only `.Look`,
   `.Camera`, or `.Edit` controls change. `--session` also accepts `"strict": true` and tracks more
   causes of staleness than upstream.
 
 | Path | Start here for |
 | --- | --- |
-| `src/linux/trace/` | The CPU tracer, which is the reference for the image. `scene.c` validates and stages packets, `bvh.c` builds the trees, `integrate.c` traces pixels, `mat_ext.c` validates and stores material extensions, `spheres.c` and `dynmesh.h` handle sphere clouds and multi-mesh pose overlays, `region.c` holds crop bounds, `pick.c` implements `--pick`, and `world.h` holds the shared types. |
+| `src/linux/trace/` | The CPU tracer, which is the reference for the image. `scene.c` validates and stages packets, `bvh.c` builds the trees, `integrate.c` traces pixels, `mat_ext.c` validates and stores material extensions, `spheres.c` and `dynmesh.h` handle sphere clouds and multi-mesh pose overlays, and `world.h` holds the shared types. |
 | `src/linux/trace/gpu/` | The core path tracer on wgpu. `dispatch.c` picks the backend, compiles specialized shaders, and submits bounded batches; `tile_policy.h` sizes tiles; `packet.c` packs the scene; `*.wgsl.inc` holds the compute kernels (`path`, `hit`, `film`, `spheres`). |
 | `src/linux/canvas.c` | Stages the scene and reports unsupported pass reveals. Windows mirrors this in `src/win/canvas_scene3d.h`. |
 | `src/linux/compute.c` | The wgpu device, buffers, and submission, including device loss. |
 | `src/linux/custom.c` | Custom stamps, which share that device and rebuild after device loss. |
 | `src/host/commands/session.blood` | `--session`. `session_proto.blood` parses requests, and `session_region.blood` works out regions and staleness. |
-| `src/host/ffi/pick.blood` | `--pick`, from the pixel request to the printed light shares (calling `src/linux/trace/pick.c` on Linux). |
+| `src/host/ffi/pick.blood` | `--pick`, from the pixel request to the printed light shares (calling the upstream CPU picker in `src/linux/unsupported.c` on Linux). |
 
 A change to a feature that both backends support needs a C and a WGSL version. Compare them by
 rendering the same still with `BLOODSHOT_TRACE=cpu` and `BLOODSHOT_TRACE=wgpu`.

@@ -24,10 +24,9 @@ The fork ships as source only. Anomaly doesn't maintain, endorse, or support it.
 
 ## What changes on Linux
 
-- When you're adjusting a small part of a shot, `--crop` and `--session` can trace just
-  that region on either the CPU or GPU. [Some effects need the whole frame](#when-a-crop-still-takes-as-long-as-a-frame).
-- You can use `--pick` to see how much each light contributes to a pixel and where the
-  reflection ray lands. [Try it on the cup](#inspect-the-lighting).
+- Upstream includes `--pick` and CPU `--crop`. This fork extends `--crop` to `wgpu` and
+  photon-caustic renders and adds `--session`, so adjusting a small part of a shot can trace
+  just that region on either the CPU or GPU. [Some effects need the whole frame](#when-a-crop-still-takes-as-long-as-a-frame).
 - Upstream renders `SphereCloud3D` on the CPU. This fork also handles plain, moving,
   stretched and tinted spheres on the GPU. The [multi-mesh support](THIRD-PARTY-NOTICES.md)
   adapted from `lolwierd/bloodshot` lets one pose update move several `DynamicMesh3D` meshes.
@@ -78,7 +77,7 @@ Suppose you want a highlight in the middle of the cup. Where should you put the 
 ./target/celadon --pick 960,540 --at f57 --json
 ```
 
-The CPU tracer estimates that the key light supplies about 82% of the luminance at that
+The CPU tracer estimates that the key light supplies about 81% of the luminance at that
 pixel. The glaze reflects the curved backdrop there (`reflection_hit`, instance 2).
 Look at `aim_highlight` for three positions where a light would reflect into the camera.
 
@@ -117,7 +116,7 @@ to require Vulkan or `BLOODSHOT_TRACE=cpu` to use the CPU throughout.
 | CPU only | `Material3D` masks, weathering, `triplanar_scale`, `weave`, `dielectric_priority` and `specular_aa` |
 | CPU and GPU | Rough glass and nested glass with equal priorities |
 | CPU only | `SphereCloud3D` texture maps and per-sphere rotations |
-| CPU only | `Vol3D`, `Medium3D`, `alpha_map`, `holdout`, matte and light-group AOVs |
+| CPU only | `Vol3D`, `Medium3D`, `Environment3D.linear_filter`, `alpha_map`, `holdout`, matte and light-group AOVs |
 | Requires MetalRT on macOS | `pass_reveal`, cryo fields, plume exclusion boxes and extended plume controls |
 | Requires MetalRT on macOS | Camera `cats_eye`, `anamorphic_squeeze`, tilt and shift |
 | Requires MetalRT on macOS | `sun_caustics` with photons, `trace_detail 2` and `temporal_merge` |
@@ -134,10 +133,6 @@ Flat 2D shots and temporal 3D renders also use the full frame.
 
 ### Limits and known issues
 
-- [`--pick`](skills/bloodshot/references/iteration.md#inspect-a-detail) uses the CPU. Its light
-  breakdown excludes flame, fog, mist and photon caustics. It can't inspect scenes with
-  `Medium3D`, `SphereCloud3D`, `alpha_map`, `holdout`, active `pass_reveal`,
-  `dielectric_priority` or rough transmissive glass.
 - Transparent shadows can come out too dark where glass objects overlap. Both this fork
   and upstream `778c7fd` fail the same [absorption test](src/host/tests/pathtrace_optics_tests.blood#L204)
   on Linux.

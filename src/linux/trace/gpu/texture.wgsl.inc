@@ -388,7 +388,11 @@ fn surface(h:Hit,r:Ray,time:f32,width:f32,frame:mat3x3f,raster:bool,allowPom:boo
             s.rough=mix(s.rough,.87,stain);
             bump+=stain*(t.x*f[0]+t.y*f[1])*.24;
             if(m.y.w==0.) {s.water=m.x.w*(1.-smoothstep(-.15,.28,t.w));}
-            s.base*=1.-.35*s.water;
+            let film=saturate(s.water);
+            if(film>0.) {
+                s.base*=1.-.60*film;
+                s.rough=mix(s.rough,.39,film);
+            }
             if(s.water>.45) {
                 let pool=smoothstep(.45,.95,s.water);
                 bump*=1.-pool;

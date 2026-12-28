@@ -220,7 +220,20 @@ static inline __attribute__((always_inline)) V path(
       r=(Ray){offset(s.p,-s.geometric),r.d};
       continue;
     }
-    if (!solid) pt_face_view(m,&s,-r.d);
+    if (!solid && m->medium.w<=1 && s.strand.y==0) {
+      s.frame.z=valid_reflection(s.geometric,-r.d,s.frame.z);
+      V tx=s.frame.x-s.frame.z*dot(s.frame.x,s.frame.z);
+      s.frame.x=dot(tx,tx)>1.e-16f ? unit(tx) : basis(s.frame.z).x;
+      V b=cross(s.frame.z,s.frame.x);
+      s.frame.y=dot(b,s.frame.y)<0 ? -b : b;
+      if (m->scatter.w) {
+        s.coat_frame.z=valid_reflection(s.geometric,-r.d,s.coat_frame.z);
+        V ctx=s.coat_frame.x-s.coat_frame.z*dot(s.coat_frame.x,s.coat_frame.z);
+        s.coat_frame.x=dot(ctx,ctx)>1.e-16f ? unit(ctx) : basis(s.coat_frame.z).x;
+        V cb=cross(s.coat_frame.z,s.coat_frame.x);
+        s.coat_frame.y=dot(cb,s.coat_frame.y)<0 ? -cb : cb;
+      } else s.coat_frame=s.frame;
+    }
     if (m->pbr.y || o->canopy) {
       V em=s.emission;
       float ss=1.f,ds=1.f;

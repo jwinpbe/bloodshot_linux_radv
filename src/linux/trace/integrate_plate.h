@@ -2,6 +2,17 @@
 // integrate.c. Included solely by src/linux/trace/integrate.c.
 #pragma once
 
+static inline V valid_reflection(V ng,V v,V n) {
+  V r=2*dot(v,n)*n-v;
+  float rng=dot(r,ng),vng=hi(0,dot(v,ng)),thresh=lo(.08f,vng);
+  if (rng>=thresh) return n;
+  V proj=r-ng*rng;
+  float plen=sqrtf(dot(proj,proj));
+  V rn=plen>1.e-6f ? proj*(sqrtf(hi(0,1-thresh*thresh))/plen)+ng*thresh : ng;
+  V h=v+rn;
+  return dot(h,h)>1.e-8f ? unit(h) : ng;
+}
+
 // A lottery in sample zero cannot decide its own weight. Keep full
 // paths for a vitreous first hit at either shoulder of a moving exposure
 // (one central pinhole ray when static). Pilots never contribute colour.
@@ -66,4 +77,26 @@ static void *plate_grow(void *cur,size_t *cap,size_t bytes) {
     return p;
   }
   return cur;
+}
+
+// Same thread as the canvas state: a crop cannot reach another thread's frame.
+static _Thread_local Region requested;
+
+void pt_set_region(uint32_t x,uint32_t y,uint32_t w,uint32_t h) {
+  requested=w && h ? (Region){x,y,w,h} : (Region){0};
+}
+static inline Region pt_region(unsigned w,unsigned h) {
+  Region r=requested;
+  if (!r.w || r.x>=w || r.y>=h) return (Region){0,0,w,h};
+  if (r.w>w-r.x) r.w=w-r.x;
+  if (r.h>h-r.y) r.h=h-r.y;
+  return r;
+}
+static inline unsigned pt_filter_reach(const float *c) {
+  unsigned passes=(unsigned)c[BS_CAM_DENOISE_PASSES];
+  if (!passes) return 0;
+  // Pass j taps two strides of 1<<j. The last pass can instead compare the 3x3
+  // patches around taps two pixels away on a silhouette, reaching three pixels.
+  unsigned last=2u<<(passes-1);
+  return 2*((1u<<(passes-1))-1)+(last<3 ? 3 : last);
 }

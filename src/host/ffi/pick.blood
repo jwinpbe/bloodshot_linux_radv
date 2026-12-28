@@ -1,5 +1,5 @@
 /// Single-pixel 3D hit, reflection ray, and per-light attribution inspector (`--pick x,y`).
-/// Traces one pixel on MetalRT, or on the CPU reference off macOS (no full-frame render, no WindowShell).
+/// Dispatches the single-pixel `pick_pixel` probe (MetalRT on macOS, CPU tracer on Linux/Windows).
 namespace bloodshot
 
 priv const PICK_HEADER_FLOATS: u64 = 48
@@ -332,7 +332,7 @@ priv fn pick_decode_report(raw: [f32], w: u32, h: u32, px: u32, py: u32, dists: 
     }
 }
 
-/// Runs the single-pixel host probe against `g` and `s` at physical pixel `(px, py)`.
+/// Runs the single-pixel MetalRT probe against `g` and `s` at physical pixel `(px, py)`.
 priv fn pick_scene3d_gpu(
     g: Geometry3D,
     s: Scene3D,
@@ -345,16 +345,10 @@ priv fn pick_scene3d_gpu(
     if w == 0u32 || h == 0u32 || px >= w || py >= h {
         fail err(ErrorKind.Cli, "--pick ($px,$py) exceeds frame bounds (${w}x${h} px)")
     }
-    if s.params.len() < CAM_WORDS + INST_WORDS {
+    if s.params.len() == 0 {
         return PickReport { pixel: PickPixel { x: px, y: py }, frame_size: PickSize { w, h }, hit: false }
     }
     s.patch.check()?
-    // The probe ABI carries no clouds, media or reveal, so naming them beats lighting a scene without them.
-    if std.os.target() != .MacOs {
-        if !s.spheres.data.is_empty() { fail err(ErrorKind.Host, "--pick cannot see SphereCloud3D draws") }
-        if pass_reveal_active(s.pass_reveal) { fail err(ErrorKind.Host, "--pick cannot attribute active pass_reveal") }
-        if !s.mat_exts.mediums.is_empty() { fail err(ErrorKind.Host, "--pick cannot attribute Medium3D volumes") }
-    }
     let buf = std.buf.filled<f32>(PICK_TOTAL_FLOATS, 0.0)
     let out = std.buf.slice_mut<f32>(mut buf, 0, PICK_TOTAL_FLOATS)
     let empty_tail: [f32] = []

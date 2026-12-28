@@ -11,9 +11,3 @@ static inline Region pt_grow(Region r,unsigned pad,unsigned w,unsigned h) {
 }
 static inline bool pt_covers(Region r,unsigned w,unsigned h) { return r.w==w && r.h==h; }
 static inline bool pt_has_row(Region r,unsigned y) { return y>=r.y && y-r.y<r.h; }
-#pragma GCC visibility push(hidden)
-// The requested rectangle clipped to a w by h plate, or the whole plate.
-Region pt_region(unsigned w,unsigned h);
-// Pixels the spatial denoiser reads beyond the rectangle it has to finish.
-unsigned pt_filter_reach(const float *camera);
-#pragma GCC visibility pop

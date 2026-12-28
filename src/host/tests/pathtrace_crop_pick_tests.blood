@@ -244,7 +244,10 @@ priv fn cp_scissor_exact(cases: [u32]) needs { Host, std.sys.Env, std.sys.Proces
     let child = std.sys.Env.var("BLOODSHOT_CROP_CHILD")
     if child is .None {
         let caller_trace = std.sys.Env.var("BLOODSHOT_TRACE") ?? ""
-        for mode in ["cpu", "wgpu"] {
+        let modes: Vec<str> = []
+        if caller_trace != "wgpu" { modes.push("cpu") }
+        if caller_trace != "cpu" { modes.push("wgpu") }
+        for mode in modes {
             let pairs: Vec<(str, str)> = [
                 ("BLOODSHOT_CROP_CHILD", mode.clone()), ("BLOODSHOT_TRACE", mode.clone())
             ]
@@ -309,9 +312,48 @@ test "bloodshot.crop: Linux scissor is exact on CPU and wgpu through denoiser an
     provide { Host, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemStdio } { cp_scissor_exact([0u32, 1u32, 2u32, 3u32])? }
 }
 
-test "bloodshot.crop: Linux scissor is exact on CPU and wgpu through caustics, air and probes" {
+test "bloodshot.crop: Linux scissor is exact on CPU and wgpu through caustics" {
     if std.os.target() != .Linux { return }
-    provide { Host, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemStdio } { cp_scissor_exact([4u32, 5u32, 6u32, 7u32])? }
+    provide { Host, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemStdio } { cp_scissor_exact([4u32, 5u32])? }
+}
+
+test "bloodshot.crop: Linux scissor is exact on CPU and wgpu through air and probes" {
+    if std.os.target() != .Linux { return }
+    provide { Host, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemStdio } { cp_scissor_exact([6u32, 7u32])? }
+}
+
+test "bloodshot.crop: CPU region scissor handles edges, odd atrous passes, and reset" {
+    if std.os.target() is .MacOs { return }
+    provide { Host } {
+        defer Host.pathtrace_region(0u32, 0u32, 0u32, 0u32)
+        let w = 64u32; let h = 48u32
+        let (g, s) = cp_box_scene(4u32, 0u32)
+        let full = trace_size(g, s, w, h)?
+
+        // ROI clamped at the bottom-right edge stays bit-exact inside and zero outside.
+        Host.pathtrace_region(48u32, 32u32, 32u32, 32u32)
+        let clamped = trace_size(g, s, w, h)?
+        cp_assert_roi_exact(full.view_of(), clamped.view_of(), w, CpRoi { x: 48, y: 32, w: 16, h: 16 })
+        assert clamped[0] == 0.0 && clamped[1] == 0.0 && clamped[2] == 0.0
+
+        // Out-of-bounds origin falls back to full frame (matching MetalRT).
+        Host.pathtrace_region(w, 0u32, 8u32, 8u32)
+        let oob = trace_size(g, s, w, h)?
+        cp_assert_roi_exact(full.view_of(), oob.view_of(), w, CpRoi { x: 0, y: 0, w, h })
+
+        // Zero height clears the scissor back to full frame.
+        Host.pathtrace_region(16u32, 12u32, 16u32, 0u32)
+        let cleared = trace_size(g, s, w, h)?
+        cp_assert_roi_exact(full.view_of(), cleared.view_of(), w, CpRoi { x: 0, y: 0, w, h })
+
+        // Odd atrous pass count (1 pass: ping-pong ends in tmp buffer) stays bit-exact inside and zero outside.
+        let (g1, s1) = cp_box_scene(4u32, 1u32)
+        let full1 = trace_size(g1, s1, w, h)?
+        Host.pathtrace_region(20u32, 14u32, 20u32, 16u32)
+        let sub1 = trace_size(g1, s1, w, h)?
+        cp_assert_roi_exact(full1.view_of(), sub1.view_of(), w, CpRoi { x: 20, y: 14, w: 20, h: 16 })
+        assert sub1[0] == 0.0 && sub1[1] == 0.0 && sub1[2] == 0.0
+    }
 }
 
 priv fn cp_temporal_scene() -> (Geometry3D, Scene3D) {
@@ -481,7 +523,6 @@ test "bloodshot.crop: render_crop PNG matches full-frame still for 1x/2x scale a
 }
 
 test "bloodshot.pick: ranks specular highlight lamp #1, detects occlusion, coat, and exact reflection" {
-    if std.os.target() is .Windows { return }
     provide { Host } {
         let g = Geometry3D {}
         let panel = g.add(Mesh3D.panel())
@@ -580,5 +621,54 @@ test "bloodshot.pick: ranks specular highlight lamp #1, detects occlusion, coat,
         // Miss pixel in the top corner above the floor.
         let mrep = pick_scene3d_gpu(g, sc, 129u32, 129u32, 2u32, 2u32, dists)?
         assert !mrep.hit
+
+        // FFI rejects out-of-bounds coordinates and undersized output buffers cleanly.
+        let short_buf = std.buf.filled<f32>(8, 0.0)
+        let short_out = std.buf.slice_mut<f32>(mut short_buf, 0, 8)
+        let empty_tail: [f32] = []
+        assert Host.pathtrace_pick(g.vertices, g.indices, g.spans, g.maps, sc.params,
+            0u32, empty_tail, sc.mat_exts.data, sc.mat_exts.ext_of_draw,
+            16u32, 16u32, 0u32, 0u32, mut short_out) == 0
+        let full_buf = std.buf.filled<f32>(PICK_TOTAL_FLOATS, 0.0)
+        let full_out = std.buf.slice_mut<f32>(mut full_buf, 0, PICK_TOTAL_FLOATS)
+        assert Host.pathtrace_pick(g.vertices, g.indices, g.spans, g.maps, sc.params,
+            0u32, empty_tail, sc.mat_exts.data, sc.mat_exts.ext_of_draw,
+            16u32, 16u32, 16u32, 0u32, mut full_out) == 0
+    }
+}
+
+test "bloodshot.pick: skips camera-hidden and alpha-cutout geometry and stays deterministic" {
+    provide { Host } {
+        let g = Geometry3D {}
+        let panel = g.add(Mesh3D.panel())
+        // 2x1 RGBA8 alpha mask: left opaque (255), right transparent (0).
+        let rgba: [u8; 8] = [255u8, 255u8, 255u8, 255u8, 0u8, 0u8, 0u8, 0u8]
+        let raw = g.image(2u32, 1u32, rgba)?
+        let cut = Map3D { index: raw.index, wrap_u: .Clamp, wrap_v: .Clamp }
+
+        let s = Scene3D {}
+        s.begin(
+            Camera3D { eye: v3(0.0, 0.0, 3.0), target: v3(0.0, 0.0, 0.0), focus_distance: 3.0, fov_y_deg: 45.0 },
+            Trace3D { sample_key: .Some(3u64), spp: 1u32, bounces: 1u32 },
+        )
+        // Draw 0: camera-hidden front card (must be skipped by primary pick ray).
+        s.instance(panel, Transform3D.at(v3(0.0, 0.0, 1.0)).scaled(4.0, 4.0, 1.0),
+            Material3D { albedo: v3(1.0, 0.0, 0.0), camera_visible: false })
+        // Draw 1: alpha-cutout middle card (left opaque, right transparent).
+        s.instance(panel, Transform3D.at(v3(0.0, 0.0, 0.0)).scaled(4.0, 4.0, 1.0),
+            Material3D { albedo: v3(0.0, 1.0, 0.0), alpha_map: cut })
+        // Draw 2: opaque back card.
+        s.instance(panel, Transform3D.at(v3(0.0, 0.0, -1.0)).scaled(6.0, 6.0, 1.0),
+            Material3D { albedo: v3(0.0, 0.0, 1.0) })
+
+        let dists: [f32] = [1.0]
+        let left = pick_scene3d_gpu(g, s, 64u32, 32u32, 16u32, 16u32, dists)?
+        let left2 = pick_scene3d_gpu(g, s, 64u32, 32u32, 16u32, 16u32, dists)?
+        assert left.hit && left.instance_id is .Some(1u32)
+        assert left2.hit && left2.instance_id is .Some(1u32)
+        assert std.json.encode(left) == std.json.encode(left2)
+
+        let right = pick_scene3d_gpu(g, s, 64u32, 32u32, 48u32, 16u32, dists)?
+        assert right.hit && right.instance_id is .Some(2u32)
     }
 }

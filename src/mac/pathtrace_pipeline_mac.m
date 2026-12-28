@@ -6,6 +6,8 @@
 #include <limits.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
+#include <time.h>
 #pragma GCC visibility push(hidden)
 
 // The host, MSL and cache all use this ordering. Auxiliary kernels share the
@@ -76,7 +78,8 @@ typedef struct {
 
 typedef struct {
     BsPipeCacheEntry cache[PipeCacheCap];
-    BsPipeLibEntry libs[BsTraversalCount][2];
+    // Slot 0: full (default opt), 1: surface-only (default opt), 2: full generic (size opt).
+    BsPipeLibEntry libs[BsTraversalCount][3];
     id<MTLDevice> configuredDev;
     uint64_t clock;
     uint64_t archiveSeq;
@@ -297,7 +300,7 @@ static uint64_t features(const BsTrace *frame, bool *outAlpha, bool *outSphereEm
 
 static BsDigest128 source_digest(id<MTLDevice> device, unsigned motion,
                                  bool surfaceOnly, uint64_t mathMode,
-                                 uint64_t mathFP, NSString *source) {
+                                 uint64_t mathFP, uint64_t optLevel, NSString *source) {
     CC_SHA256_CTX ctx;
     CC_SHA256_Init(&ctx);
     const char tag[] = "bm-trace-archive-v3";
@@ -311,6 +314,9 @@ static BsDigest128 source_digest(id<MTLDevice> device, unsigned motion,
         (uint64_t)(surfaceOnly ? 1u : 0u),
     };
     CC_SHA256_Update(&ctx, meta, (CC_LONG)sizeof(meta));
+    // Only mix non-default optimizationLevel so existing specialized archives stay warm.
+    if (optLevel != 0)
+        CC_SHA256_Update(&ctx, &optLevel, (CC_LONG)sizeof(optLevel));
     const char *devName = device.name.UTF8String;
     if (!devName) devName = "";
     CC_SHA256_Update(&ctx, devName, (CC_LONG)(strlen(devName) + 1));
@@ -355,9 +361,61 @@ static NSURL *archive_path(BsDigest128 source, BsTraceKey key) {
     return [NSURL fileURLWithFileSystemRepresentation:path isDirectory:NO relativeToURL:nil];
 }
 
+static inline double pso_ms_since(uint64_t t0) {
+    return (double)(clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - t0) * 1.0e-6;
+}
+
+static id<MTLComputePipelineState> archive_try_load(id<MTLDevice> device,
+                                                    MTLComputePipelineDescriptor *p,
+                                                    NSURL *url, const char *dst) {
+    struct stat st;
+    if (stat(dst, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0) return nil;
+    MTLBinaryArchiveDescriptor *desc=[MTLBinaryArchiveDescriptor new];
+    desc.url=url;
+    NSError *ignored=nil;
+    id<MTLBinaryArchive> archive=[device newBinaryArchiveWithDescriptor:desc error:&ignored];
+    if (!archive) return nil;
+    p.binaryArchives=@[archive];
+    ignored=nil;
+    id<MTLComputePipelineState> hit=[device newComputePipelineStateWithDescriptor:p
+        options:MTLPipelineOptionFailOnBinaryArchiveMiss reflection:nil error:&ignored];
+    if (!hit) p.binaryArchives=@[];
+    return hit;
+}
+
+// Serialize concurrent cold compiles of the same key (and all-branches generic
+// PSOs) so parallel test/film processes do not stampede MTLCompilerService.
+// Fixed lock files are never unlinked to avoid POSIX flock unlink races; a
+// read-only or sandboxed cache directory falls back cleanly to unlocked (-1).
+static int archive_lock_acquire(const char *dir, bool generic, uint32_t stripe) {
+    if (!dir) return -1;
+    char lockPath[PATH_MAX];
+    int n = generic
+        ? snprintf(lockPath, sizeof(lockPath), "%s/.trace-generic.lock", dir)
+        : snprintf(lockPath, sizeof(lockPath), "%s/.trace-compile-%x.lock", dir, stripe & 15u);
+    if (n <= 0 || (size_t)n >= sizeof(lockPath)) return -1;
+    int fd = open(lockPath, O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+    if (fd < 0) return -1;
+    while (flock(fd, LOCK_EX) != 0) {
+        if (errno == EINTR) continue;
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+static void archive_lock_release(int fd) {
+    if (fd < 0) return;
+    (void)flock(fd, LOCK_UN);
+    close(fd);
+}
+
 static id<MTLComputePipelineState> build(id<MTLDevice> device, id<MTLFunction> fn,
                                          id<MTLFunction> order, id<MTLFunction> sphereIsect,
-                                         NSURL *url, NSError **err) {
+                                         NSURL *url, bool generic, uint32_t stripe,
+                                         double libMs, NSError **err) {
+    const bool logInfo = getenv("BLOODSHOT_GPU_INFO") != NULL;
+    const uint64_t tStart = logInfo ? clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) : 0;
     MTLComputePipelineDescriptor *p=[MTLComputePipelineDescriptor new];
     p.computeFunction=fn;
     if (order || sphereIsect) {
@@ -366,42 +424,78 @@ static id<MTLComputePipelineState> build(id<MTLDevice> device, id<MTLFunction> f
         else links.functions=order ? @[order] : @[sphereIsect];
         p.linkedFunctions=links;
     }
-    if (!url) return [device newComputePipelineStateWithDescriptor:p options:MTLPipelineOptionNone reflection:nil error:err];
-    struct stat st;
-    const char *dst = url.fileSystemRepresentation;
-    if (!dst) return [device newComputePipelineStateWithDescriptor:p options:MTLPipelineOptionNone reflection:nil error:err];
-    bool existed = stat(dst, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0;
-    MTLBinaryArchiveDescriptor *desc=[MTLBinaryArchiveDescriptor new];
-    if (existed) desc.url=url;
-    id<MTLBinaryArchive> archive=[device newBinaryArchiveWithDescriptor:desc error:NULL];
-    if (existed && archive) {
-        p.binaryArchives=@[archive];
-        id<MTLComputePipelineState> hit=[device newComputePipelineStateWithDescriptor:p
-            options:MTLPipelineOptionFailOnBinaryArchiveMiss reflection:nil error:NULL];
-        if (hit) return hit;
-        p.binaryArchives=@[];
+    const char *dst = url ? url.fileSystemRepresentation : NULL;
+    if (!dst) {
+        id<MTLComputePipelineState> pso=[device newComputePipelineStateWithDescriptor:p
+            options:MTLPipelineOptionNone reflection:nil error:err];
+        if (logInfo)
+            fprintf(stderr, "trace: pso generic=%d hit=nocache lib_ms=%.1f pso_ms=%.1f\n",
+                    generic ? 1 : 0, libMs, pso_ms_since(tStart));
+        return pso;
+    }
+    id<MTLComputePipelineState> hit = archive_try_load(device, p, url, dst);
+    if (hit) {
+        if (logInfo)
+            fprintf(stderr, "trace: pso generic=%d hit=warm lib_ms=%.1f pso_ms=%.1f\n",
+                    generic ? 1 : 0, libMs, pso_ms_since(tStart));
+        return hit;
+    }
+    NSURL *parent = url.URLByDeletingLastPathComponent;
+    const char *dir = parent.fileSystemRepresentation;
+    const bool writable = dir && access(dir, W_OK | X_OK) == 0;
+    if (!writable) {
+        id<MTLComputePipelineState> pso=[device newComputePipelineStateWithDescriptor:p
+            options:MTLPipelineOptionNone reflection:nil error:err];
+        if (logInfo)
+            fprintf(stderr, "trace: pso generic=%d hit=readonly lib_ms=%.1f pso_ms=%.1f\n",
+                    generic ? 1 : 0, libMs, pso_ms_since(tStart));
+        return pso;
+    }
+    const uint64_t tLock = logInfo ? clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) : 0;
+    int lockFd = archive_lock_acquire(dir, generic, stripe);
+    const double lockMs = logInfo ? pso_ms_since(tLock) : 0.0;
+    if (lockFd >= 0) {
+        hit = archive_try_load(device, p, url, dst);
+        if (hit) {
+            archive_lock_release(lockFd);
+            if (logInfo)
+                fprintf(stderr, "trace: pso generic=%d hit=waited lib_ms=%.1f lock_ms=%.1f pso_ms=%.1f\n",
+                        generic ? 1 : 0, libMs, lockMs, pso_ms_since(tStart) - lockMs);
+            return hit;
+        }
     }
     // Rebuild into a fresh empty archive on miss or corrupt/stale file so we
     // never keep broken entries when atomically replacing the cached path.
-    if (!archive || existed) {
-        desc.url=nil;
-        archive=[device newBinaryArchiveWithDescriptor:desc error:NULL];
-    }
-    if (archive && [archive addComputePipelineFunctionsWithDescriptor:p error:NULL]) {
-        NSURL *parent = url.URLByDeletingLastPathComponent;
-        const char *dir = parent.fileSystemRepresentation;
+    // Pass a non-NULL NSError** because Metal's serializeToURL:error: can
+    // dereference error on write failure.
+    const uint64_t tAdd = logInfo ? clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) : 0;
+    MTLBinaryArchiveDescriptor *desc=[MTLBinaryArchiveDescriptor new];
+    NSError *archErr=nil;
+    id<MTLBinaryArchive> archive=[device newBinaryArchiveWithDescriptor:desc error:&archErr];
+    archErr=nil;
+    bool added = archive && [archive addComputePipelineFunctionsWithDescriptor:p error:&archErr];
+    const double addMs = logInfo ? pso_ms_since(tAdd) : 0.0;
+    if (added) {
         char tmpPath[PATH_MAX];
-        int tn = dir ? snprintf(tmpPath, sizeof(tmpPath), "%s/.trace-%ld-%llu-%u.tmp",
-                                dir, (long)getpid(), (unsigned long long)++g_pipe.archiveSeq, (unsigned)arc4random()) : -1;
+        int tn = snprintf(tmpPath, sizeof(tmpPath), "%s/.trace-%ld-%llu-%u.tmp",
+                          dir, (long)getpid(), (unsigned long long)++g_pipe.archiveSeq, (unsigned)arc4random());
         if (tn > 0 && (size_t)tn < sizeof(tmpPath)) {
             NSURL *tmp = [NSURL fileURLWithFileSystemRepresentation:tmpPath isDirectory:NO relativeToURL:nil];
             // Concurrent film processes may populate the same key; always unlink on failure.
-            if (![archive serializeToURL:tmp error:NULL] || rename(tmpPath, dst) != 0)
+            archErr=nil;
+            if (![archive serializeToURL:tmp error:&archErr] || rename(tmpPath, dst) != 0)
                 unlink(tmpPath);
         }
         p.binaryArchives=@[archive];
     }
-    return [device newComputePipelineStateWithDescriptor:p options:MTLPipelineOptionNone reflection:nil error:err];
+    archive_lock_release(lockFd);
+    const uint64_t tPso = logInfo ? clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) : 0;
+    id<MTLComputePipelineState> pso=[device newComputePipelineStateWithDescriptor:p
+        options:MTLPipelineOptionNone reflection:nil error:err];
+    if (logInfo)
+        fprintf(stderr, "trace: pso generic=%d hit=miss add=%d lib_ms=%.1f lock_ms=%.1f add_ms=%.1f pso_ms=%.1f\n",
+                generic ? 1 : 0, added ? 1 : 0, libMs, lockMs, addMs, pso_ms_since(tPso));
+    return pso;
 }
 
 @implementation BsTraceProgram
@@ -434,7 +528,7 @@ BsTraceProgram *bs_trace_pipeline(const BsTrace *frame, char *err, size_t cap) {
     bool hasSpheres=frame->spheres.totalCount>0u;
     bool needOrder=ties || hasAlpha || generic || (motion!=0u && frame->mediums.tlasNulls);
     bool planarLights=!generic && frame->planarLightsOnly && !sphereEmit;
-    unsigned tier=surfaceOnly ? 1u : 0u;
+    unsigned tier=surfaceOnly ? 1u : (generic ? 2u : 0u);
     // Keep the same camera reduction for every media subset. Specializing
     // individual channels can drop color components on Metal. The bound
     // textures still select which layers to store.
@@ -457,13 +551,16 @@ BsTraceProgram *bs_trace_pipeline(const BsTrace *frame, char *err, size_t cap) {
     }
     NSError *failure=nil;
     BsPipeLibEntry *slot=&g_pipe.libs[motion][tier];
+    double libMs=0.0;
     if (!slot->lib || slot->dev!=device) {
+        const bool logInfo = getenv("BLOODSHOT_GPU_INFO") != NULL;
+        const uint64_t tLib = logInfo ? clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) : 0;
         NSString *body=surfaceOnly ? bs_trace_surface_msl(motion) : bs_trace_ray_msl(motion);
         NSString *source=[@"#define SPECIALIZE 1\n" stringByAppendingString:body];
         // Function constants may remove branches, never reassociate a
         // radiance sum. Keep the same transcendental implementations.
         MTLCompileOptions *options=[MTLCompileOptions new];
-        uint64_t mathMode=0, mathFP=0;
+        uint64_t mathMode=0, mathFP=0, optLevel=0;
         if (@available(macOS 15.0,*)) {
             options.mathMode=MTLMathModeSafe;
             options.mathFloatingPointFunctions=MTLMathFloatingPointFunctionsFast;
@@ -477,14 +574,24 @@ BsTraceProgram *bs_trace_pipeline(const BsTrace *frame, char *err, size_t cap) {
             mathMode=0;
             mathFP=1;
         }
+        // BsControlGeneric enables all 41 feature constants at once for parity
+        // checks; size optimization avoids megakernel inlining/unrolling blowup
+        // in MTLCompilerService while keeping specialized PSOs on default opt.
+        if (generic) {
+            if (@available(macOS 13.0,*)) {
+                options.optimizationLevel=MTLLibraryOptimizationLevelSize;
+                optLevel=(uint64_t)options.optimizationLevel;
+            }
+        }
         id<MTLLibrary> lib=[device newLibraryWithSource:source options:options error:&failure];
         if (!lib) {
             bs_err_set_ns(err,cap,"compiling the specialized ray library",failure);
             return nil;
         }
+        if (logInfo) libMs=pso_ms_since(tLib);
         *slot=(BsPipeLibEntry){
             .dev=device, .lib=lib,
-            .digest=source_digest(device,motion,surfaceOnly,mathMode,mathFP,source),
+            .digest=source_digest(device,motion,surfaceOnly,mathMode,mathFP,optLevel,source),
         };
     }
     MTLFunctionConstantValues *values=[MTLFunctionConstantValues new];
@@ -510,8 +617,9 @@ BsTraceProgram *bs_trace_pipeline(const BsTrace *frame, char *err, size_t cap) {
     NSURL *url=(frame->control & ~cachedControl) ? nil : archive_path(slot->digest,key);
     id<MTLFunction> order=needOrder ? [lib newFunctionWithName:@"first_face"] : nil;
     id<MTLFunction> sphereFn=hasSpheres ? [lib newFunctionWithName:@"isect_sphere"] : nil;
+    uint32_t stripe=(uint32_t)((key.features ^ (key.features >> 32) ^ key.flags ^ (key.flags >> 32)) & 15u);
     id<MTLComputePipelineState> pso=fn && (!needOrder || order) &&
-        (!hasSpheres || sphereFn) ? build(device,fn,order,sphereFn,url,&failure) : nil;
+        (!hasSpheres || sphereFn) ? build(device,fn,order,sphereFn,url,generic,stripe,libMs,&failure) : nil;
     if (!pso) {
         bs_err_set_ns(err,cap,"specializing Scene3D trace_paths",failure);
         return nil;

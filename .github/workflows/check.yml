@@ -81,6 +81,7 @@ jobs:
             clang clang-20 zlib1g-dev rsync unzip curl xz-utils \
             libfribidi-dev libfreetype-dev libharfbuzz-dev libfontconfig-dev \
             libpng-dev libcairo2-dev libexif-dev libglu1-mesa-dev libicu-dev \
+            libwayland-dev libxcb1-dev libxkbcommon-dev \
             libmagickwand-6.q16-dev glslc mesa-vulkan-drivers pkg-config
 
       - name: Cache pinned Blood 0.0.23 toolchain
@@ -217,6 +218,8 @@ jobs:
           export LD_LIBRARY_PATH="$ff/lib"
           export CC=clang-20
           export BLOOD_TEST_TIMEOUT_MS=120000
+          # Bound llvmpipe worker threads so headless UI/wgpu does not oversubscribe 4-vCPU runners.
+          export LP_NUM_THREADS=2
           export BLOODSHOT_TRACE=cpu
           ./scripts/bloodshot verify celadon
           ./scripts/bloodshot verify copper_relay
@@ -239,7 +242,10 @@ jobs:
             --only src/host/tests/pathtrace_linux_atmo_tests.blood \
             --only src/host/tests/pathtrace_shadow_group_tests.blood \
             --only src/host/tests/pathtrace_crop_pick_tests.blood \
-            --only src/host/tests/pathtrace_pick_linux_tests.blood \
+            --only src/host/tests/pathtrace_environment_tests.blood \
+            --only src/host/tests/gpu_print_tests.blood \
+            --only src/project/text/font_list_tests.blood \
+            --only tools/wrapper_dir_tests.blood \
             --only src/host/tests/pathtrace_temporal_qa_tests.blood \
             --only src/host/tests/pathtrace_telephoto_tests.blood \
             --only src/host/tests/pathtrace_linux_photon_tests.blood \
@@ -260,6 +266,7 @@ jobs:
           export LD_LIBRARY_PATH="$ff/lib"
           export CC=clang-20
           export BLOOD_TEST_TIMEOUT_MS=120000
+          export LP_NUM_THREADS=2
           # Runs the C23 tile-policy harness, custom-stamp device-loss test (using glslc),
           # and wgpu strip/fault/loss tests against lavapipe (mesa-vulkan-drivers).
           # On llvmpipe, hardware-only auto-adapter checks skip and fault sweeps run
@@ -270,7 +277,8 @@ jobs:
             --only src/host/tests/pathtrace_telephoto_tests.blood \
             --only src/host/tests/pathtrace_thin_tests.blood \
             --only src/host/tests/pathtrace_shadow_group_tests.blood \
-            --only src/host/tests/pathtrace_dynmesh_tests.blood
+            --only src/host/tests/pathtrace_dynmesh_tests.blood \
+            --only src/host/tests/pathtrace_crop_pick_tests.blood
 
       - name: Verify Linux C sources syntax (C23, warnings fatal)
         shell: bash

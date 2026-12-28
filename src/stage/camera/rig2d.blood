@@ -310,10 +310,11 @@ priv fn project_layer_warp(p: CameraPose, mut effects: bloodshot.gpu.EffectStack
 }
 
 /// Projects backing-pixel layer effects (`LayerEffect.project` / `corner_pin` tag 8,
-/// `LayerEffect.mask` tag 11, and the source aperture of `LayerEffect.surface_grid` tag 18) in
-/// `effects` through camera `p`. All three run before `LayerTransform` in `layout_pt * px_per_pt`
-/// coordinates. Tag-18 destination vertices live in the immutable 1x surface bank and stay in
-/// unprojected canvas pixel-center coordinates.
+/// `LayerEffect.mask` tag 11, and `LayerEffect.surface_grid` tag 18) in `effects` through camera
+/// `p`. All three run before `LayerTransform` in `layout_pt * px_per_pt` coordinates. Tag 18
+/// projects its source aperture (`words[4..7]`) and composes its destination-vertex camera
+/// transform `(zoom - 1, tx_px, ty_px, 0)` into `words[12..15]` (all-zero = identity) so the
+/// immutable 1x surface bank stays untouched.
 @budget(max_heap_allocs: 0)
 priv fn project_layer_effects(p: CameraPose, mut effects: bloodshot.gpu.EffectStack, px_per_pt: f32) {
     let n = std.num.min<u64>(effects.count, 16)
@@ -333,12 +334,23 @@ priv fn project_layer_effects(p: CameraPose, mut effects: bloodshot.gpu.EffectSt
             let oy = o.y * s
             let w = effects.words[at + 6] * z
             let h = effects.words[at + 7] * z
+            let zf = z.to_f64()
+            let sf = s.to_f64()
+            let cx = p.vw_pt.to_f64() * 0.5 + p.shake_dx.to_f64()
+            let cy = p.vh_pt.to_f64() * 0.5 + p.shake_dy.to_f64()
+            let tx = sf * (cx - p.x.to_f64() * zf)
+            let ty = sf * (cy - p.y.to_f64() * zf)
+            let z0 = 1.0 + effects.words[at + 12].to_f64()
+            let dz1 = (zf * z0 - 1.0).to_f32()
+            let tx1 = (zf * effects.words[at + 13].to_f64() + tx).to_f32()
+            let ty1 = (zf * effects.words[at + 14].to_f64() + ty).to_f32()
             if !(z > 0.0) || !std.f32.is_finite(z) || !std.f32.is_finite(ox) || !std.f32.is_finite(oy)
-                || !std.f32.is_finite(w) || !std.f32.is_finite(h) {
-                effects.words[at + 4] = 0.0
-                effects.words[at + 5] = 0.0
-                effects.words[at + 6] = 0.0
-                effects.words[at + 7] = 0.0
+                || !std.f32.is_finite(w) || !std.f32.is_finite(h)
+                || !(z0 > 0.0) || !std.f64.is_finite(z0)
+                || !std.f32.is_finite(dz1) || !std.f32.is_finite(1.0 + dz1) || !(1.0 + dz1 > 0.0)
+                || !std.f32.is_finite(tx1) || !std.f32.is_finite(ty1) {
+                for j in 4..8u64 { effects.words[at + j] = 0.0 }
+                for j in 12..16u64 { effects.words[at + j] = 0.0 }
             } else {
                 // Keep negative origins signed so an aperture pushed off canvas fails closed in
                 // the native validator instead of silently clamping and skewing source UVs.
@@ -346,6 +358,10 @@ priv fn project_layer_effects(p: CameraPose, mut effects: bloodshot.gpu.EffectSt
                 effects.words[at + 5] = clamp_mask_px(oy, -65536.0)
                 effects.words[at + 6] = clamp_mask_px(w, 0.0)
                 effects.words[at + 7] = clamp_mask_px(h, 0.0)
+                effects.words[at + 12] = dz1
+                effects.words[at + 13] = tx1
+                effects.words[at + 14] = ty1
+                effects.words[at + 15] = 0.0
             }
             continue
         }
@@ -369,7 +385,7 @@ priv fn project_layer_effects(p: CameraPose, mut effects: bloodshot.gpu.EffectSt
 
 /// Carries a frame's pre-comp layer transforms and backing-pixel `LayerEffect.project` /
 /// `corner_pin` (tag 8), `LayerEffect.mask` (tag 11), and `LayerEffect.surface_grid` (tag 18)
-/// source-aperture geometry (`Stage.layers`) through camera
+/// aperture and destination-vertex geometry (`Stage.layers`) through camera
 /// `p` in place (`CameraPose.layer_transform`), so each layer scales and turns about the point its
 /// anchor is filmed at and its warps and masks (`px_per_pt`) stay locked to the projected content.
 /// The identity pose leaves every layer bit-identical. Once per frame, like `apply_shaders`.

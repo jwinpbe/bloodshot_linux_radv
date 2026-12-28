@@ -389,7 +389,7 @@ priv fn linux_mat_ext_check_triplanar() needs { Host, std.sys.Stdio } fails { Er
     let uv_r = linux_mat_ext_region(p_wuv.view_of(), 16u32, 12u32, 15u32, 2u32, 6u32).x
     std.sys.Stdio.eprintln("linux_triplanar flat=${nf.x} bump=${nb.x} wet_tri=$tri_l/$tri_r wet_uv=$uv_l/$uv_r")
     assert std.f32.abs(tri_l - tri_r) < 0.01
-    assert uv_r < uv_l * 0.78
+    assert uv_r < uv_l * 0.5
 
     // Triplanar + specular_aa on a flat normal map at yaw=0.0993 (sin^4 just below 1e-4)
     // must match the unmapped mirror (verifies pt_tri_kept normalization).

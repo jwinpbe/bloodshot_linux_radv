@@ -433,7 +433,11 @@ Surface pt_surface_yarn(const World *w,Hit h,Ray r,float time,float width,Axes f
       else wet_src=read_map(w,m->y.w,false,uv).x;
     } else wet_src=1-smooth(-.15f,.28f,q.w);
     s.water=m->x.w*wet_src;
-    s.base*=1-.35f*s.water;
+    float film=sat(s.water);
+    if (film>0.f) {
+      s.base*=1-.60f*film;
+      s.rough=lerp(s.rough,.39f,film);
+    }
     if (s.water>.45f) {
       float pool=smooth(.45f,.95f,s.water);
       bump*=1.f-pool;
