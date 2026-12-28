@@ -255,6 +255,139 @@ test "bloodshot.pick.linux: shares add up to the rendered pixel through glass, c
     }
 }
 
+priv fn pl_film_scene(film_nm: f32, key: u64) -> (Geometry3D, Scene3D) {
+    let g = Geometry3D {}
+    let panel = g.add(Mesh3D.panel())
+    let s = Scene3D {}
+    s.begin(
+        Camera3D { eye: v3(0.0, 0.8, 3.0), target: v3(0.0, 0.0, 0.0), focus_distance: 3.1, fov_y_deg: 45.0 },
+        Trace3D { sample_key: .Some(key), spp: 1024u32, bounces: 4u32, firefly_limit: 0.0, environment: v3(0.8, 0.8, 0.8) },
+    )
+    s.instance(panel, Transform3D {}.pitch(-std.f32.PI * 0.5).scaled(8.0, 8.0, 1.0),
+        Material3D { albedo: v3(0.12, 0.11, 0.1), roughness: 0.8 })
+    s.instance(panel, Transform3D.at(v3(0.0, 0.3, 0.0)).pitch(-std.f32.PI * 0.5).scaled(8.0, 8.0, 1.0),
+        Material3D {
+            albedo: v3(1.0, 1.0, 1.0), roughness: 0.0, ior: 1.5, transmission: 1.0
+            thin_thickness: 0.01, film_ior: 2.4, film_thickness_nm: film_nm
+        })
+    (move g, move s)
+}
+
+test "bloodshot.pick.linux: thin-wall glass with a thin film matches the rendered pixel" {
+    if std.os.target() is .MacOs { return }
+    provide { Host, std.sys.SystemStdio } {
+        let film = 57.0f32
+        let (g, s) = pl_film_scene(film, 0)
+        let rep = pl_pick(g, s, PL_MID)?
+        let got = rep.total_luma ?? 0.0
+        let want = 0.0f32
+        for key in 0..16u64 {
+            let (gk, sk) = pl_film_scene(film, key)
+            want += pl_render(gk, sk, PL_MID)? / 16.0
+        }
+        let (gb, sb) = pl_film_scene(0.0, 0)
+        let bare = pl_pick(gb, sb, PL_MID)?.total_luma ?? 0.0
+        std.sys.Stdio.eprintln("pick thin film: total=$got rendered=$want bare=$bare")
+        assert want > 0.0 && pl_close(got, want, 0.035)
+        assert std.f32.abs(got - bare) > 0.04 * want
+    }
+}
+
+priv fn pl_clear_mis_scene(key: u64) -> (Geometry3D, Scene3D) {
+    let g = Geometry3D {}
+    let panel = g.add(Mesh3D.panel())
+    let s = Scene3D {}
+    s.begin(
+        Camera3D { eye: v3(0.0, 0.6, 3.0), target: v3(0.0, 0.0, 0.0), focus_distance: 3.06, fov_y_deg: 45.0 },
+        Trace3D {
+            sample_key: .Some(key), spp: 1024u32, bounces: 4u32, denoise_passes: 1u32
+            firefly_limit: 1000.0, environment: v3(0.0, 0.0, 0.0)
+        },
+    )
+    s.instance(panel, Transform3D {}.pitch(-std.f32.PI * 0.5).scaled(6.0, 6.0, 1.0),
+        Material3D { albedo: v3(0.6, 0.5, 0.4), roughness: 0.8 })
+    // Clear-shadow thin-wall glass close under the lamp lengthens last_dist from the floor.
+    s.instance(panel, Transform3D.at(v3(0.0, 1.5, 0.0)).pitch(-std.f32.PI * 0.5).scaled(8.0, 8.0, 1.0),
+        Material3D {
+            albedo: v3(1.0, 1.0, 1.0), roughness: 0.0, ior: 1.5, transmission: 1.0, thin_thickness: 0.01
+        })
+    s.softbox(panel, v3(0.0, 1.8, 0.0), v3(0.4, 0.0, 0.0), v3(0.0, 0.0, 0.4), v3(20.0, 20.0, 20.0))
+    (move g, move s)
+}
+
+test "bloodshot.pick.linux: clear-shadow thin-wall MIS weights lamps with last_dist" {
+    if std.os.target() is .MacOs { return }
+    provide { Host, std.sys.SystemStdio } {
+        let (g, s) = pl_clear_mis_scene(0)
+        let rep = pl_pick(g, s, PL_MID)?
+        let got = rep.total_luma ?? 0.0
+        let want = 0.0f32
+        for key in 0..16u64 {
+            let (gk, sk) = pl_clear_mis_scene(key)
+            want += pl_render(gk, sk, PL_MID)? / 16.0
+        }
+        std.sys.Stdio.eprintln("pick clear MIS: total=$got rendered=$want")
+        assert want > 0.001 && pl_close(got, want, 0.03)
+    }
+}
+
+priv fn pl_solid_glass_scene(spot: bool, photons: u32, denoise: u32, key: u64) -> (Geometry3D, Scene3D) {
+    let g = Geometry3D {}
+    let panel = g.add(Mesh3D.panel())
+    let slab = g.add(Mesh3D.slab(v3(6.0, 0.2, 6.0), 0.0))
+    let s = Scene3D {}
+    s.begin(
+        Camera3D { eye: v3(0.0, 0.5, 3.0), target: v3(0.0, 0.0, 0.0), focus_distance: 3.04, fov_y_deg: 45.0 },
+        Trace3D {
+            sample_key: .Some(key), spp: 1024u32, bounces: 4u32
+            denoise_passes: denoise, firefly_limit: if denoise > 0u32 { 1000.0 } else { 0.0 }
+            photons, environment: v3(0.0, 0.0, 0.0)
+        },
+    )
+    s.instance(panel, Transform3D {}.pitch(-std.f32.PI * 0.5).scaled(6.0, 6.0, 1.0),
+        Material3D { albedo: v3(0.6, 0.5, 0.4), roughness: 0.8 })
+    // Closed solid glass slab above the camera, between the floor receiver and the lamp.
+    s.instance(slab, Transform3D.at(v3(0.0, 1.0, 0.0)), Material3D { ior: 1.5, transmission: 1.0 })
+    if spot {
+        s.spot(panel, Spot3D {
+            center: v3(0.0, 2.5, 0.0), aim: v3(0.0, 0.0, 0.0), inner_deg: 30.0, outer_deg: 40.0
+            width: 1.0, height: 1.0, radiance: v3(8.0, 8.0, 8.0), caustics: true
+        })
+    } else {
+        s.softbox(panel, v3(0.0, 2.2, 0.0), v3(1.2, 0.0, 0.0), v3(0.0, 0.0, 1.2), v3(6.0, 6.0, 6.0))
+    }
+    (move g, move s)
+}
+
+test "bloodshot.pick.linux: solid glass clear shadows suppress direct lamp arrival and match the render" {
+    if std.os.target() is .MacOs { return }
+    provide { Host, std.sys.SystemStdio } {
+        let (g, s) = pl_solid_glass_scene(false, 0u32, 1u32, 0)
+        let rep = pl_pick(g, s, PL_MID)?
+        let got = rep.total_luma ?? 0.0
+        let want = 0.0f32
+        for key in 0..16u64 {
+            let (gk, sk) = pl_solid_glass_scene(false, 0u32, 1u32, key)
+            want += pl_render(gk, sk, PL_MID)? / 16.0
+        }
+        std.sys.Stdio.eprintln("pick solid clear shadow: total=$got rendered=$want")
+        assert want > 0.001 && pl_close(got, want, 0.03)
+    }
+}
+
+test "bloodshot.pick.linux: caustic spot photons suppress lamp arrival through solid glass" {
+    if std.os.target() is .MacOs { return }
+    provide { Host, std.sys.SystemStdio } {
+        let (g0, s0) = pl_solid_glass_scene(true, 0u32, 0u32, 0)
+        let open = pl_draw_luma(pl_pick(g0, s0, PL_MID)?, 2u32)
+        let (g1, s1) = pl_solid_glass_scene(true, 4096u32, 0u32, 0)
+        let photon = pl_pick(g1, s1, PL_MID)?
+        let closed = pl_draw_luma(photon, 2u32)
+        std.sys.Stdio.eprintln("pick spot photons: share=$open -> $closed")
+        assert open > 0.001 && closed == 0.0
+    }
+}
+
 /// Two wide suns, a softbox and a studio dome over a glossy floor; zero switches a source off.
 priv fn pl_suns(east: f32, west: f32, box: f32, dome: bool, key: u64) -> (Geometry3D, Scene3D) {
     let g = Geometry3D {}

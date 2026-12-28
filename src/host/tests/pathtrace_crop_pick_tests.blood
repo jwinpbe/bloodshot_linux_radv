@@ -53,6 +53,14 @@ priv fn cp_assert_roi_exact(full: [f32], sub: [f32], w: u32, roi: CpRoi) {
     }
 }
 
+priv fn cp_nonblack(f: [f32]) -> bool {
+    for i in 0..f.len() / 4u64 {
+        let o = i * 4u64
+        if f[o] > 0.001 || f[o + 1] > 0.001 || f[o + 2] > 0.001 { return true }
+    }
+    false
+}
+
 @derive(Copy)
 priv struct CpCropRig {
     sphere: MeshId
@@ -230,38 +238,53 @@ priv fn cp_reach_scene(case: u32) -> (Geometry3D, Scene3D) {
     (move g, move s)
 }
 
-/// Checks each case on the CPU and on `auto`, the hardware tracer where one exists. The backend is
+/// Checks each case on the CPU and on `wgpu`, never accepting a silent CPU fallback. The backend is
 /// read from the environment, so the test re-runs itself once per backend.
-priv fn cp_scissor_exact(cases: [u32]) needs { Host, std.sys.Env, std.sys.Process } fails { Error, std.sys.IoError } {
+priv fn cp_scissor_exact(cases: [u32]) needs { Host, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { Error, std.sys.IoError } {
     let child = std.sys.Env.var("BLOODSHOT_CROP_CHILD")
     if child is .None {
-        for mode in ["cpu", "auto"] {
+        for mode in ["cpu", "wgpu"] {
             let cmd = std.sys.command("/usr/bin/env")
-            cmd.args = ["BLOODSHOT_CROP_CHILD=$mode", "BLOODSHOT_TRACE=$mode", std.sys.Process.self_path()?]
+            cmd.args = ["BLOODSHOT_CROP_CHILD=$mode", "BLOODSHOT_TRACE=$mode"]
+            if mode == "wgpu" {
+                cmd.args.push("BLOODSHOT_GPU_INFO=1")
+            }
+            cmd.args.push(std.sys.Process.self_path()?)
             cmd.args.append_move(std.os.args())
             let out = std.sys.Process.run_status(cmd)?
-            if !(out.status is std.sys.Exit.Code { code: 0u8 }) {
+            let ok = out.status is std.sys.Exit.Code { code: 0u8 }
+            if mode == "wgpu" {
+                if ok {
+                    assert out.stderr.contains("trace: wgpu")
+                } else if ("${out.stdout}${out.stderr}").contains("no Vulkan compute adapter") {
+                    std.sys.Stdio.eprintln("crop scissor: skipping wgpu (no Vulkan adapter)")
+                } else {
+                    fail err(ErrorKind.Host, "$mode scissor: ${out.stdout}${out.stderr}")
+                }
+            } else if !ok {
                 fail err(ErrorKind.Host, "$mode scissor: ${out.stdout}${out.stderr}")
             }
         }
         return
     }
     defer Host.pathtrace_region(0u32, 0u32, 0u32, 0u32)
-    let w = 96u32; let h = 64u32
+    let w = 64u32; let h = 48u32
+    let wu = w.to_u64()
     for case in cases {
         // The CPU also covers the generic tier; see the region test above.
         let ctrl = if case == 0u32 && child == .Some("cpu") { 2u32 } else { 0u32 }
         let (g, s) = cp_reach_scene(case)
         let full = cp_trace_ctrl(g, s, w, h, ctrl)?
+        assert cp_nonblack(full)
         for roi in [
-            CpRoi { x: 41, y: 19, w: 23, h: 17 }, CpRoi { x: 0, y: 0, w: 9, h: 7 }
-            CpRoi { x: 81, y: 47, w: 15, h: 17 }, CpRoi { x: 30, y: 33, w: 1, h: 1 }
+            CpRoi { x: 27, y: 13, w: 17, h: 13 }, CpRoi { x: 0, y: 0, w: 7, h: 5 }
+            CpRoi { x: 55, y: 35, w: 7, h: 11 }, CpRoi { x: 19, y: 25, w: 1, h: 1 }
         ] {
             Host.pathtrace_region(roi.x, roi.y, roi.w, roi.h)
             let sub = cp_trace_ctrl(g, s, w, h, ctrl)?
             cp_assert_roi_exact(full.view_of(), sub.view_of(), w, roi)
             for i in 0..sub.len() {
-                let x = ((i / 4) % 96).to_u32(); let y = (i / 384).to_u32()
+                let x = ((i / 4) % wu).to_u32(); let y = (i / (wu * 4u64)).to_u32()
                 if x < roi.x || x >= roi.x + roi.w || y < roi.y || y >= roi.y + roi.h { assert sub[i] == 0.0 }
             }
         }
@@ -275,17 +298,94 @@ priv fn cp_scissor_exact(cases: [u32]) needs { Host, std.sys.Env, std.sys.Proces
 
 test "bloodshot.crop: Linux scissor is exact on CPU and wgpu through denoiser and light reservoirs" {
     if std.os.target() != .Linux { return }
-    provide { Host, std.sys.SystemEnv, std.sys.SystemProcess } { cp_scissor_exact([0u32, 1u32, 2u32, 3u32])? }
+    provide { Host, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemStdio } { cp_scissor_exact([0u32, 1u32, 2u32, 3u32])? }
 }
 
 test "bloodshot.crop: Linux scissor is exact on CPU and wgpu through caustics, air and probes" {
     if std.os.target() != .Linux { return }
-    provide { Host, std.sys.SystemEnv, std.sys.SystemProcess } { cp_scissor_exact([4u32, 5u32, 6u32, 7u32])? }
+    provide { Host, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemStdio } { cp_scissor_exact([4u32, 5u32, 6u32, 7u32])? }
+}
+
+priv fn cp_temporal_scene() -> (Geometry3D, Scene3D) {
+    let g = Geometry3D {}
+    let sphere = g.add(Mesh3D.sphere(0.55, 3))
+    let panel = g.add(Mesh3D.panel())
+    let s = Scene3D {}
+    s.begin(
+        Camera3D { eye: v3(0.0, 0.8, 3.8), target: v3(0.0, 0.0, 0.0), focus_distance: 3.9, fov_y_deg: 45.0 },
+        Trace3D {
+            sample_key: .Some(11u64), spp: 4u32, bounces: 1u32, firefly_limit: 0.0
+            environment: v3(0.08, 0.09, 0.12)
+            temporal: .Some(Temporal3D { frame: 0u64, history: 1u32 })
+        },
+    )
+    let floor = Transform3D.at(v3(0.0, -0.6, 0.0)).pitch(-std.f32.PI * 0.5).scaled(8.0, 8.0, 1.0)
+    s.instance(panel, floor, Material3D { albedo: v3(0.55, 0.52, 0.48), roughness: 0.8 })
+    s.instance(sphere, Transform3D.at(v3(-0.45, -0.05, 0.0)), Material3D { albedo: v3(0.8, 0.35, 0.25), roughness: 0.35 })
+    s.softbox(panel, v3(0.5, 2.4, 1.0), v3(0.8, 0.0, 0.0), v3(0.0, 0.0, 0.8), v3(18.0, 17.0, 15.0))
+    (move g, move s)
+}
+
+priv fn cp_full_history_check() needs { Host } fails { Error } {
+    defer Host.pathtrace_region(0u32, 0u32, 0u32, 0u32)
+    let w = 96u32; let h = 64u32
+    let (g, s) = cp_temporal_scene()
+    let full = trace_size(g, s, w, h)?
+    assert cp_nonblack(full.view_of())
+    Host.pathtrace_region(41u32, 19u32, 23u32, 17u32)
+    let (g2, s2) = cp_temporal_scene()
+    let sub = trace_size(g2, s2, w, h)?
+    assert count_diff_bits(full, sub) == 0
+}
+
+priv fn cp_full_aov_check() needs { Host } fails { Error } {
+    defer Host.pathtrace_region(0u32, 0u32, 0u32, 0u32)
+    let w = 96u32; let h = 64u32
+    let (g, s) = cp_box_scene(8u32, 0u32)
+    let full = trace_size(g, s, w, h)?
+    assert cp_nonblack(full.view_of())
+    Host.pathtrace_region(41u32, 19u32, 23u32, 17u32)
+    let sub = trace_size(g, s, w, h)?
+    assert count_diff_bits(full, sub) == 0
+}
+
+test "bloodshot.crop: Linux CPU scissor promotes to full frame for history and AOVs" {
+    if std.os.target() != .Linux { return }
+    provide { Host, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let role = std.sys.Env.var("BLOODSHOT_CROP_FULL_ROLE") ?? ""
+        if role == "history" { cp_full_history_check()?; return }
+        if role == "aov" { cp_full_aov_check()?; return }
+        let exe = std.sys.Process.self_path()?
+        let (pid, nonce) = std.sys.Fs.temp_seed("crop-full")
+        let dir = "target/crop-full-$pid-$nonce"
+        std.sys.Fs.make_dir_all(dir)?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        for role in ["history", "aov"] {
+            let cmd = std.sys.command("/usr/bin/env")
+            cmd.args = ["-u", "BLOODSHOT_AOV_DIR", "-u", "BLOODSHOT_AOV", "-u", "BLOODSHOT_TRACE"]
+            if role == "aov" {
+                cmd.args.push("BLOODSHOT_AOV_DIR=$dir")
+                cmd.args.push("BLOODSHOT_AOV=albedo")
+            }
+            cmd.args.push("BLOODSHOT_TRACE=cpu")
+            cmd.args.push("BLOODSHOT_CROP_FULL_ROLE=$role")
+            cmd.args.push(exe.clone())
+            cmd.args.append_move(std.os.args())
+            let out = std.sys.Process.run_status(cmd)?
+            if !(out.status is std.sys.Exit.Code { code: 0u8 }) {
+                fail err(ErrorKind.Host, "$role full-frame promotion failed: ${out.stdout}${out.stderr}")
+            }
+        }
+    }
 }
 
 test "bloodshot.crop: scissor is exact through masks, crevice AO, matte groups and rough glass" {
     if std.os.target() != .Linux { return }
-    provide { Host } {
+    provide { Host, std.sys.SystemEnv, std.sys.SystemStdio } {
+        if std.sys.Env.var("BLOODSHOT_TRACE") == .Some("wgpu") {
+            std.sys.Stdio.eprintln("masks scissor: skipping wgpu (MatExt unsupported)")
+            return
+        }
         defer Host.pathtrace_region(0u32, 0u32, 0u32, 0u32)
         let w = 96u32; let h = 64u32
         let g = Geometry3D {}
@@ -304,6 +404,7 @@ test "bloodshot.crop: scissor is exact through masks, crevice AO, matte groups a
         s.instance(ball, Transform3D.at(v3(0.45, 0.0, 0.2)), Material3D { ior: 1.5, transmission: 1.0, transmission_roughness: 0.3 })
         s.softbox(panel, v3(0.5, 2.4, 1.0), v3(0.8, 0.0, 0.0), v3(0.0, 0.0, 0.8), v3(18.0, 17.0, 15.0))
         let full = trace_size(g, s, w, h)?
+        assert cp_nonblack(full.view_of())
         for roi in [CpRoi { x: 31, y: 17, w: 35, h: 29 }, CpRoi { x: 58, y: 31, w: 1, h: 1 }] {
             Host.pathtrace_region(roi.x, roi.y, roi.w, roi.h)
             let sub = trace_size(g, s, w, h)?

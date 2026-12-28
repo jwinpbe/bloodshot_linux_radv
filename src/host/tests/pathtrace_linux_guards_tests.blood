@@ -46,6 +46,7 @@ test "bloodshot: raw DRAW_KIND_LENS and sun_caustics with photons are refused of
     provide { Host } {
         let cam = guard_camera()
         assert guard_reason(cam, Trace3D { sun_caustics: true }) == ""
+        assert guard_reason(cam, Trace3D { sun_caustics: false, photons: 1024u32 }) == ""
         assert guard_reason(cam, Trace3D { sun_caustics: true, photons: 1024u32 }).contains("sun_caustics requires MetalRT")
 
         let g = Geometry3D {}
@@ -68,6 +69,56 @@ priv fn guard_capture_reason(spec: CanvasSpec) -> str needs { ui.WindowHost, Hos
         let _ = film_scene3d_frame(spec, bloodshot.gpu.CinemaGrade.studio_neutral())?
         ""
     } catch { Error { detail, .. } => detail.clone() }
+}
+
+@derive(Copy)
+priv struct GuardReveal {
+    panel: MeshId
+    reveal: bool
+}
+
+impl Painter for GuardReveal {
+    fn draw(rig: GuardReveal, _sample: Sample, mut stage: Stage, mut v: ui.View<PreviewMsg>) {
+        let root = v.open_stack("root", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill })
+        let cam = Camera3D { eye: v3(0.0, 0.0, 2.0), target: v3(0.0, 0.0, 0.0), focus_distance: 2.0, fov_y_deg: 40.0 }
+        stage.scene3d.begin(cam, Trace3D { sample_key: .Some(19u64), spp: 2u32, bounces: 1u32, denoise_passes: 0u32 })
+        stage.scene3d.instance(rig.panel, Transform3D {}.scaled(4.0, 4.0, 1.0),
+            Material3D { emission: v3(0.35, 0.025, 0.02) })
+        if rig.reveal { stage.scene3d.pass_reveal = PassReveal3D { mode: .Clay, radius: 1.0 } }
+        v.end(move root)
+    }
+}
+
+/// Full capture path: evaluate the rig, then run the canvas plate setup that checks pass_reveal.
+priv fn guard_reveal_render(active: bool) -> str needs { ui.WindowHost, Host } {
+    let spec = CanvasSpec { width_px: EvenPx(16u32), height_px: EvenPx(16u32), scale: .OneX, ..CanvasSpec.hd1080p60() }
+    let g = Geometry3D {}
+    let panel = g.add(Mesh3D.panel())
+    let scene = Scene<GuardReveal> {
+        title: "GuardReveal", spec, duration_ns: ms(100), geometry: move g,
+        rig: GuardReveal { panel, reveal: active },
+        tl: CompiledTimeline.empty(ms(100)), audio: [],
+    }
+    try {
+        let sh = open_headless_for(spec, scene.title, scene.fonts.view_of(), scene.images.view_of())?
+        defer sh.close()
+        let h = EvalHarness.new(scene)
+        h.frame(scene, 0)
+        let post = PostScratch.new()
+        let pixels = std.buf.filled<u8>(spec.frame_bytes(), 0u8)
+        let out = std.buf.slice_mut<u8>(mut pixels, 0, spec.frame_bytes())
+        capture_scene_bgra(scene, spec, 0, mut sh, mut h.stage, mut h.slab, mut h.scratch, mut h.fb, mut post, mut out)?
+        ""
+    } catch { Error { detail, .. } => detail.clone() }
+}
+
+test "bloodshot.gpu: active pass_reveal is refused by the render path off macOS" {
+    if std.os.target() is .MacOs { return }
+    provide { ui.WindowHost, Host } {
+        assert guard_reveal_render(false) == ""
+        let refused = guard_reveal_render(true)
+        assert refused.contains("pass_reveal requires MetalRT")
+    }
 }
 
 test "bloodshot.gpu: trace_detail 2 and temporal_merge are refused off macOS" {

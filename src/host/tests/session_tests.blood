@@ -15,7 +15,7 @@ priv struct SessionTestPose {
     priv cue_ms: u64
     priv offset: V3
     priv matte: bool
-    /// Hero feature only the CPU tracer shades: 1 masks, 2 crevice AO, 3 matte group, 4 rough glass.
+    /// Hero features: 1 masks, 2 crevice AO, 3 matte group, 4 rough glass.
     priv ext: u32
 }
 
@@ -112,7 +112,20 @@ priv fn session_test_build(pose: SessionTestPose) -> Result<Scene<SessionTestRig
     let g = Geometry3D {}
     let panel = g.add(Mesh3D.panel())
     let sphere = g.add(Mesh3D.sphere(0.28, 2))
-    let mask = try { g.image(1u32, 1u32, [200u8, 200u8, 200u8, 255u8])? } catch { e => return .Err(e) }
+    // Rebuilds with a moved sphere also change the geometry digest's map content.
+    let shade: u8 = if pose.sphere_x != 0.0 { 180u8 } else { 200u8 }
+    let mask = try { g.image(1u32, 1u32, [shade, shade, shade, 255u8])? } catch { e => return .Err(e) }
+    let fonts: Vec<FontSpec> = if pose.offset.x >= 0.5 {
+        [FontSpec { slot: 200u8, spec: "assets/fonts/openmono-kinky-400.ttf" }]
+    } else if pose.offset.x >= 0.25 {
+        [FontSpec { slot: 200u8, spec: "assets/fonts/anton.ttf" }]
+    } else { [] }
+    let images: Vec<ImageSpec> = if pose.offset.x >= 0.75 {
+        [ImageSpec {
+            slot: 1u32
+            path: if pose.offset.y >= 0.5 { "assets/pictures/grain.png" } else { "assets/pictures/dark-gradient.png" }
+        }]
+    } else { [] }
     let spec = CanvasSpec {
         width_px: EvenPx(240u32), height_px: EvenPx(160u32), scale: BackingScale.OneX
         shutter_samples: SubSamples(1u8), shutter_deg: 0u16
@@ -122,13 +135,17 @@ priv fn session_test_build(pose: SessionTestPose) -> Result<Scene<SessionTestRig
         title: "SessionTest", spec, duration_ns: NS_PER_S
         rig: SessionTestRig { pose, panel, sphere, mask }
         tl: CompiledTimeline.empty(NS_PER_S), audio: [], cuts: []
-        geometry: move g
+        fonts, images, geometry: move g
     })
 }
 
 priv fn session_test_apply(mut scene: Scene<SessionTestRig>, move pose: SessionTestPose) -> Result<(), Error> {
     scene.rig.pose = pose
     .Ok(())
+}
+
+priv fn session_test_apply_fail(mut _scene: Scene<SessionTestRig>, move _pose: SessionTestPose) -> Result<(), Error> {
+    .Err(err(ErrorKind.Host, "apply rejected"))
 }
 
 priv fn session_test_open() -> (LookdevSession, Scene<SessionTestRig>) fails { Error } {
@@ -268,13 +285,34 @@ test "bloodshot.session: protocol, strict FilmParams validation, atomic set, bou
         let (_, u4) = session_send(mut sess, mut scene, "{\"cmd\":\"undo\"}")?
         assert !json_bool(u4, "ok")? && json_str(u4, "error")? == "nothing to undo"
 
-        // Bounded undo stack.
+        // A failing apply leaves the resident scene, params and undo stack untouched.
+        let fail_raw = std.bytes.of_str("{\"cmd\":\"set\",\"name\":\"rough\",\"value\":0.6}")
+        assert lookdev_dispatch_param(mut sess, mut scene, session_test_bind, session_test_build,
+            .Some(session_test_apply_fail), fail_raw.view_of())
+        let failed = std.json.decode_bytes<std.json.Value>(sess.reply.view_of())?
+        assert !json_bool(failed, "ok")? && json_str(failed, "error")? == "apply rejected"
+        assert sess.undo_stack.is_empty()
+        assert std.f32.abs(scene.rig.pose.rough - 0.45) < 1.0e-6
+        let (_, after_fail) = session_send(mut sess, mut scene, "{\"cmd\":\"params\"}")?
+        assert find_param_value(after_fail, "rough")? == std.json.decode<std.json.Value>("0.45")?
+
+        // Bounded undo stack evicts the oldest entries and keeps the newest.
         for i in 0..70u64 {
-            let v = if (i % 2) == 0 { "true" } else { "false" }
-            let (_, r) = session_send(mut sess, mut scene, "{\"cmd\":\"set\",\"name\":\"bloom\",\"value\":$v}")?
+            let v = 100u64 + i
+            let (_, r) = session_send(mut sess, mut scene, "{\"cmd\":\"set\",\"name\":\"cue\",\"value\":$v}")?
             assert json_bool(r, "ok")?
         }
         assert sess.undo_stack.len() == SESSION_UNDO_MAX
+        let (_, undo1) = session_send(mut sess, mut scene, "{\"cmd\":\"undo\"}")?
+        assert json_bool(undo1, "ok")? && find_param_value(undo1, "cue")? == std.json.decode<std.json.Value>("168")?
+        for _ in 0..62u64 {
+            let (_, u) = session_send(mut sess, mut scene, "{\"cmd\":\"undo\"}")?
+            assert json_bool(u, "ok")?
+        }
+        let (_, undo_last) = session_send(mut sess, mut scene, "{\"cmd\":\"undo\"}")?
+        assert json_bool(undo_last, "ok")? && find_param_value(undo_last, "cue")? == std.json.decode<std.json.Value>("105")?
+        let (_, undo_none) = session_send(mut sess, mut scene, "{\"cmd\":\"undo\"}")?
+        assert !json_bool(undo_none, "ok")? && json_str(undo_none, "error")? == "nothing to undo"
 
         // Malformed lines and invalid render arguments return ok:false without aborting.
         for bad in [
@@ -447,6 +485,7 @@ test "bloodshot.session.gpu: partial object and rect re-render, exactness, stale
         let _ = session_send(mut sess, mut scene, "{\"cmd\":\"set\",\"name\":\"sphere_x\",\"value\":0.35}")?
         let (_, sm) = session_send(mut sess, mut scene, "{\"cmd\":\"render\",\"at\":\"f0\",\"out\":\"$dir/s2.png\",\"object\":1,\"pad\":6,\"spp\":2}")?
         assert json_bool(sm, "may_be_stale_outside")? && json_list_contains(sm, "stale_reasons", "shadow_or_transform")?
+        assert json_list_contains(sm, "stale_reasons", "material_or_texture")?
         // Union of previous and moved sphere bounds is wider than the stationary box.
         assert json_u64_at(sm.get("traced_rect")?, 2)? > rw
 
@@ -540,6 +579,36 @@ test "bloodshot.session.gpu: staleness carries until a full frame, strict promot
     }
 }
 
+test "bloodshot.session.gpu: font and image upload changes reopen the shell" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.sys.SystemFs, std.sys.Clock.Live, ui.WindowHost, Host } {
+        let (pid, nonce) = std.sys.Fs.temp_seed("session-uploads")
+        let dir = "target/session-uploads-$pid-$nonce"
+        std.sys.Fs.make_dir_all(dir)?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        let (sess, scene) = session_test_open()?
+        defer lookdev_session_close(mut sess)
+        let head = "{\"cmd\":\"render\",\"at\":\"f0\",\"out\":\"$dir/a.png\",\"spp\":2"
+        let (_, first) = session_send(mut sess, mut scene, "$head}")?
+        assert json_bool(first, "ok")? && sess.shell_open
+        // A rebuild that keeps the empty uploads keeps the shell resident.
+        let (_, geo) = session_send(mut sess, mut scene, "{\"cmd\":\"set\",\"name\":\"offset\",\"value\":[0.1,0.0,0.0]}")?
+        assert json_bool(geo, "rebuilt_scene")? && sess.shell_open
+        for edit in [
+            "{\"cmd\":\"set\",\"name\":\"offset\",\"value\":[0.25,0.0,0.0]}",
+            "{\"cmd\":\"set\",\"name\":\"offset\",\"value\":[0.5,0.0,0.0]}",
+            "{\"cmd\":\"set\",\"name\":\"offset\",\"value\":[0.75,0.0,0.0]}",
+            "{\"cmd\":\"set\",\"name\":\"offset\",\"value\":[0.75,0.5,0.0]}",
+        ] {
+            let (_, moved) = session_send(mut sess, mut scene, edit)?
+            assert json_bool(moved, "ok")? && json_bool(moved, "rebuilt_scene")?
+            assert !sess.shell_open
+            let (_, reopened) = session_send(mut sess, mut scene, "$head}")?
+            assert json_bool(reopened, "ok")? && sess.shell_open
+        }
+    }
+}
+
 test "bloodshot.session.gpu: mask, weather, matte and rough-glass edits keep geometry, report staleness and match a fresh session" {
     if std.os.target() != .Linux { return }
     provide { std.sys.SystemFs, std.sys.Clock.Live, ui.WindowHost, Host } {
@@ -599,8 +668,33 @@ test "bloodshot.session: every camera, trace, lamp, transform and material word 
     )
     eval.stage.scene3d.instance(ball, Transform3D {}, Material3D {})
     eval.stage.scene3d.softbox(panel, v3(0.4, 2.5, 1.2), v3(0.8, 0.0, 0.0), v3(0.0, 0.0, 0.8), v3(9.0, 9.0, 9.0))
+    let cloud = SphereCloud3D {}
+    cloud.push(v3(0.0, 0.0, 0.0), 0.2)
+    eval.stage.scene3d.sphere_cloud(cloud, Transform3D {}, Material3D {})
     let idx = pick_index_new()
     let base = capture_session_snapshot(mut idx, g, geometry_digest(g), eval.stage, eval.fb, 240u32, 160u32)
+    let whole = SessionRect { x: 0u32, y: 0u32, w: 120u32, h: 160u32 }
+
+    // Trace settings, bounce budgets and probe grids each report their own reason.
+    let denoise = eval.stage.scene3d.params[CAM_DENOISE_PASSES]
+    eval.stage.scene3d.params[CAM_DENOISE_PASSES] = if denoise > 0.5 { 0.0 } else { 1.0 }
+    let trace_snap = capture_session_snapshot(mut idx, g, geometry_digest(g), eval.stage, eval.fb, 240u32, 160u32)
+    eval.stage.scene3d.params[CAM_DENOISE_PASSES] = denoise
+    assert trace_snap.trace_hash != base.trace_hash
+    assert session_stale_reasons(trace_snap, base, whole) == ["trace_settings"]
+
+    let bounces = eval.stage.scene3d.params[13]
+    eval.stage.scene3d.params[13] = 2.0
+    let bounce_snap = capture_session_snapshot(mut idx, g, geometry_digest(g), eval.stage, eval.fb, 240u32, 160u32)
+    eval.stage.scene3d.params[13] = bounces
+    assert bounce_snap.bounces == 2u32 && session_stale_reasons(bounce_snap, base, whole) == ["indirect_bounces"]
+
+    eval.stage.scene3d.params[CAM_PROBE_ITERS] = 1.0
+    let probe_snap = capture_session_snapshot(mut idx, g, geometry_digest(g), eval.stage, eval.fb, 240u32, 160u32)
+    eval.stage.scene3d.params[CAM_PROBE_ITERS] = 0.0
+    assert probe_snap.probe_iters == 1u32
+    let probe_reasons = session_stale_reasons(probe_snap, base, whole)
+    assert probe_reasons.contains("indirect_bounces") && probe_reasons.contains("trace_settings")
 
     // Focus, lens radius, roll and blades are camera edits; sky, dome, air and HDRI are light.
     for k in 0..CAM_WORDS {
@@ -622,9 +716,30 @@ test "bloodshot.session: every camera, trace, lamp, transform and material word 
         assert lamp_cur.light_hash != base.light_hash || w == INST_KIND
         assert (lamp_cur.geom_hash != base.geom_hash) == draw_word_is_spatial(w)
     }
-    // Same stream lengths, one vertex moved.
+    // Sphere side-tables own the geometry hash.
+    let center = eval.stage.scene3d.spheres.data[0]
+    eval.stage.scene3d.spheres.data[0] = center + 0.25
+    let sphere_snap = capture_session_snapshot(mut idx, g, geometry_digest(g), eval.stage, eval.fb, 240u32, 160u32)
+    eval.stage.scene3d.spheres.data[0] = center
+    assert sphere_snap.geom_hash != base.geom_hash
+    assert session_stale_reasons(sphere_snap, base, whole) == ["shadow_or_transform"]
+    // Same stream lengths, one vertex moved, and the refreshed digest reports it.
+    let digest_before = geometry_digest(g)
     g.vertices[0] = g.vertices[0] + 0.5
-    let bent = capture_session_snapshot(mut idx, g, geometry_digest(g), eval.stage, eval.fb, 240u32, 160u32)
-    let whole = SessionRect { x: 0u32, y: 0u32, w: 120u32, h: 160u32 }
+    let digest_bent = geometry_digest(g)
+    assert digest_bent.mesh != digest_before.mesh
+    let bent = capture_session_snapshot(mut idx, g, digest_bent, eval.stage, eval.fb, 240u32, 160u32)
     assert session_stale_reasons(bent, base, whole) == ["shadow_or_transform"]
+    // Map and medium side-table changes each reach the surface/light hashes.
+    let _map = g.image(1u32, 1u32, [128u8, 128u8, 128u8, 255u8])?
+    let map_digest = geometry_digest(g)
+    assert map_digest.maps != digest_bent.maps
+    let map_snap = capture_session_snapshot(mut idx, g, map_digest, eval.stage, eval.fb, 240u32, 160u32)
+    assert map_snap.surface_hash != bent.surface_hash && map_snap.light_hash != bent.light_hash
+    assert session_stale_reasons(map_snap, bent, whole) == ["emissive_or_light", "material_or_texture"]
+    eval.stage.scene3d.mat_exts.mediums.push(0u32)
+    let medium_snap = capture_session_snapshot(mut idx, g, map_digest, eval.stage, eval.fb, 240u32, 160u32)
+    eval.stage.scene3d.mat_exts.mediums.clear()
+    assert medium_snap.surface_hash != map_snap.surface_hash && medium_snap.light_hash != map_snap.light_hash
+    assert session_stale_reasons(medium_snap, map_snap, whole) == ["emissive_or_light", "material_or_texture"]
 }

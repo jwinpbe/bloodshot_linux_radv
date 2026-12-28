@@ -91,8 +91,9 @@ static uint8_t u16_to_u8(uint8_t hi, uint8_t lo) {
   return (uint8_t)((s * 255u + 32767u) / 65535u);
 }
 
-// Matches flash_limit.blood's rounding for 16-bit PNGs; the simplified libpng
-// read path truncates the low byte when converting 16-bit samples to RGBA8.
+// Detects 16-bit grayscale/RGB/GA/RGBA PNGs. Untagged and sRGB ones use the
+// custom rounding path below for parity with flash_limit.blood; gAMA/iCCP
+// color-managed PNGs fall back to libpng's simplified read path instead.
 static bool png_is_16bit(const uint8_t *data, size_t size) {
   if (size < 33 || png_sig_cmp(data, 0, 8) ||
       png_get_uint_32(data + 8) != 13 || memcmp(data + 12, "IHDR", 4))
@@ -122,7 +123,8 @@ static void convert_row16(const uint8_t *src, uint8_t *dst, png_uint_32 w,
 }
 
 static bool decode_png16(const uint8_t *data, size_t size, unsigned *wp,
-                         unsigned *hp, uint8_t **out) {
+                         unsigned *hp, uint8_t **out, bool *fallback) {
+  *fallback = false;
   png_structp png = png_create_read_struct(PNG_LIBPNG_VER_STRING, NULL, NULL, NULL);
   if (!png)
     return false;
@@ -132,8 +134,8 @@ static bool decode_png16(const uint8_t *data, size_t size, unsigned *wp,
     return false;
   }
   PngMemory mem = {data, size, 0};
-  uint8_t *pixels = NULL, *raw = NULL, *row = NULL;
-  png_bytep *rows = NULL;
+  uint8_t *volatile pixels = NULL, *volatile raw = NULL, *volatile row = NULL;
+  png_bytep *volatile rows = NULL;
   bool ok = false;
   if (setjmp(png_jmpbuf(png)))
     goto done;
@@ -146,7 +148,24 @@ static bool decode_png16(const uint8_t *data, size_t size, unsigned *wp,
   if (depth != 16 || (color != 0 && color != 2 && color != 4 && color != 6) ||
       !w || !h || (uint64_t)w * h > 33554432)
     goto done;
+  if (png_get_valid(png, info, PNG_INFO_iCCP)) {
+    *fallback = true;
+    goto done;
+  }
+  if (png_get_valid(png, info, PNG_INFO_gAMA)) {
+    double gamma = 0.45455;
+    png_get_gAMA(png, info, &gamma);
+    if (fabs(gamma - 0.45455) > 1e-4) {
+      *fallback = true;
+      goto done;
+    }
+  }
   int channels = color == 0 ? 1 : color == 2 ? 3 : color == 4 ? 2 : 4;
+  if (png_get_valid(png, info, PNG_INFO_tRNS) &&
+      (color == 0 || color == 2)) {
+    png_set_tRNS_to_alpha(png);
+    channels++;
+  }
   pixels = malloc(4ull * w * h);
   if (!pixels)
     goto done;
@@ -215,10 +234,14 @@ uint64_t bloodshot_image_open_slice(const uint8_t *path, uint64_t len,
   unsigned w = 0, h = 0;
   if (!turn || turn > 8)
     goto bad;
+  bool decoded16 = false;
   if (png_is_16bit(data, size)) {
-    if (!decode_png16(data, size, &w, &h, &pixels))
+    bool fallback = false;
+    decoded16 = decode_png16(data, size, &w, &h, &pixels, &fallback);
+    if (!decoded16 && !fallback)
       goto bad;
-  } else {
+  }
+  if (!decoded16) {
     if (!png_image_begin_read_from_memory(&im, data, size))
       goto bad;
     im.format = PNG_FORMAT_RGBA;

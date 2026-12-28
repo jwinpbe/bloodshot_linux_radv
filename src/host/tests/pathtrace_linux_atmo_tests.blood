@@ -1,6 +1,8 @@
-/// Depth through air on Linux: three wooded ridges at 8, 35 and 110 m receding into `Fog`, and a
-/// handbill crossing bright sky and dark leaves in `Air3D`. Every expected value is Beer-Lambert
-/// extinction plus closed-form in-scatter, evaluated here rather than read back from the tracer.
+/// Depth through air on Linux: three wooded ridges at 8, 35 and 110 m receding into `Fog`, a
+/// `Mist3D` pocket in front of a leaf wall, and a handbill crossing bright sky and dark leaves in
+/// `Air3D`. The Fog check is Beer-Lambert extinction plus closed-form in-scatter evaluated here
+/// and the Mist3D check compares its analytic (1-r²)² composite with a no-mist control; the Air3D
+/// moving-edge check is a tracer-reference regression pin against supersampled still frames.
 namespace bloodshot
 
 priv const ATMO_W: u64 = 96
@@ -11,6 +13,7 @@ priv const ATMO_SKY: V3 = V3 { x: 0.9, y: 1.0, z: 1.2 }
 priv const ATMO_FOG: V3 = V3 { x: 0.70, y: 0.62, z: 0.50 }
 priv const ATMO_DEPTH: [f32; 3] = [8.0, 35.0, 110.0]
 priv const ATMO_CREST: [f32; 3] = [-0.13, 0.0, 0.12]
+priv const ATMO_MIST_EXT: f32 = 1.2
 
 /// Crest height of ridge `k` at world `x`: jagged tree tops, linear between vertices.
 priv fn atmo_crest(k: u64, x: f32) -> f32 {
@@ -163,7 +166,7 @@ test "bloodshot.gpu: denoising keeps leaf contrast at the fogged Beer-Lambert le
     }
 }
 
-priv fn render_mist_wall(spp: u32, passes: u32) -> Vec<f32> needs { Host } fails { Error } {
+priv fn render_mist_wall(spp: u32, passes: u32, with_mist: bool) -> Vec<f32> needs { Host } fails { Error } {
     let g = Geometry3D {}
     let leaves = atmo_leaves(mut g)?
     let panel = g.add(Mesh3D.panel())
@@ -171,16 +174,52 @@ priv fn render_mist_wall(spp: u32, passes: u32) -> Vec<f32> needs { Host } fails
     s.begin(Camera3D { eye: v3(0.0, 0.0, 0.0), target: v3(0.0, 0.0, -1.0), focus_distance: 8.0, fov_y_deg: ATMO_FOV },
         Trace3D { sample_key: .Some(11u64), spp, bounces: 2u32, firefly_limit: 0.0, environment: ATMO_SKY, denoise_passes: passes })
     s.instance(panel, Transform3D.at(v3(0.0, 0.0, -8.0)).scaled(16.0, 16.0, 1.0), leaves)
-    s.mist(panel, Transform3D.at(v3(0.0, 0.0, -4.0)).scaled(12.0, 12.0, 1.0),
-        Mist3D { extinction: v3(1.2, 1.2, 1.2), source: ATMO_FOG })
+    if with_mist {
+        s.mist(panel, Transform3D.at(v3(0.0, 0.0, -4.0)).scaled(12.0, 12.0, 1.0),
+            Mist3D { extinction: v3(ATMO_MIST_EXT, ATMO_MIST_EXT, ATMO_MIST_EXT), source: ATMO_FOG })
+    }
     trace_size(g, s, ATMO_W.to_u32(), ATMO_H.to_u32())?
 }
 
-test "bloodshot.gpu: denoising does not print leaf pigment onto Mist3D light" {
+/// Mean linear RGB of the central patch, where the mist ellipsoid is nearly on-axis.
+priv fn atmo_mist_mean(a: [f32]) -> V3 {
+    let sum = v3(0.0, 0.0, 0.0)
+    let n = 0.0f32
+    for y in 29..35 {
+        for x in 42..54 {
+            let o = 4 * (y * ATMO_W + x)
+            sum.x += a[o]
+            sum.y += a[o + 1]
+            sum.z += a[o + 2]
+            n += 1.0
+        }
+    }
+    v3(sum.x / n, sum.y / n, sum.z / n)
+}
+
+test "bloodshot.gpu: mist attenuation and denoising preserve the analytic leaf wall" {
     if std.os.target_os() == 1u8 { return }
     provide { Host, std.sys.SystemStdio } {
-        let truth = render_mist_wall(256u32, 0u32)?
-        let smooth = render_mist_wall(16u32, 3u32)?
+        let truth = render_mist_wall(256u32, 0u32, true)?
+        let clear = render_mist_wall(256u32, 0u32, false)?
+        let smooth = render_mist_wall(16u32, 3u32, true)?
+        let clear_mean = atmo_mist_mean(clear.view_of())
+        let mist_mean = atmo_mist_mean(truth.view_of())
+        // On-axis (1-r²)² integral over the unit z-radius pocket is 16/15; extinction is ATMO_MIST_EXT.
+        let trans = std.f32.exp(-ATMO_MIST_EXT * 16.0 / 15.0)
+        let veil = 1.0 - trans
+        // Front mist composites ATMO_FOG over the leaf wall: out = wall * T + source * (1 - T).
+        let want = v3(
+            clear_mean.x * trans + ATMO_FOG.x * veil,
+            clear_mean.y * trans + ATMO_FOG.y * veil,
+            clear_mean.z * trans + ATMO_FOG.z * veil,
+        )
+        let shift = v3(mist_mean.x - clear_mean.x, mist_mean.y - clear_mean.y, mist_mean.z - clear_mean.z)
+        std.sys.Stdio.eprintln("mist composite: clear=(${clear_mean.x},${clear_mean.y},${clear_mean.z}) mist=(${mist_mean.x},${mist_mean.y},${mist_mean.z}) want=(${want.x},${want.y},${want.z}) shift=(${shift.x},${shift.y},${shift.z})")
+        assert std.f32.abs(mist_mean.x - want.x) < 0.02
+        assert std.f32.abs(mist_mean.y - want.y) < 0.02
+        assert std.f32.abs(mist_mean.z - want.z) < 0.02
+        assert std.f32.abs(shift.x) > 0.05 && std.f32.abs(shift.y) > 0.05 && std.f32.abs(shift.z) > 0.05
         let rmse = parity_rmse_roi(truth.view_of(), smooth.view_of(), ATMO_W, 8u64)
         std.sys.Stdio.eprintln("mist denoise: rmse=$rmse")
         assert rmse < 0.002

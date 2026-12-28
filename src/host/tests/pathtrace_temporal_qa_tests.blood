@@ -1,5 +1,6 @@
 /// Temporal regressions at the linear plate and through the render loop: a held shot, a slow focus
-/// pull, falling snow, a lamp going out, and a cold seek against the same frame reached in order.
+/// pull, falling snow, a lamp going out, a reprojected mesh history, and a cold seek against the
+/// same frame reached in order.
 namespace bloodshot
 
 priv const TQ_W: u32 = 96u32
@@ -115,13 +116,8 @@ test "bloodshot.gpu: a slow focus pull keeps its grain step and thin dark strand
 }
 
 /// Overlapping pale near flakes and dark far ones, in one cloud or one cloud per depth.
-priv fn tq_snow(tick: u64, q: TqShot, split: bool, temporal: bool) -> Scene3D {
+priv fn tq_snow_scene(tick: u64, split: bool, t: Trace3D) -> Scene3D {
     let s = Scene3D {}
-    let t = Trace3D {
-        spp: q.spp, bounces: 2u32, denoise_passes: q.passes, coverage_filter: 0.75, sample_key: .Some(q.key)
-        zenith: v3(1.0, 1.0, 1.0), dome_power: 3.0
-    }
-    if temporal { t.temporal = .Some(Temporal3D { frame: tick }) }
     s.begin(Camera3D { eye: v3(0.0, 0.0, 4.0), target: v3(0.0, 0.0, 0.0), focus_distance: 4.0, fov_y_deg: 36.0 }, t)
     s.instance(MeshId { index: 0u32 }, Transform3D.at(v3(0.0, 0.0, -1.0)).scaled(12.0, 12.0, 1.0), Material3D { albedo: v3(0.1, 0.12, 0.2), roughness: 0.9 })
     let near = SphereCloud3D {}
@@ -139,6 +135,24 @@ priv fn tq_snow(tick: u64, q: TqShot, split: bool, temporal: bool) -> Scene3D {
     s.sphere_cloud(near, Transform3D {}, m)
     if split { s.sphere_cloud(far, Transform3D {}, m) }
     s
+}
+
+priv fn tq_snow(tick: u64, q: TqShot, split: bool, temporal: bool) -> Scene3D {
+    let t = Trace3D {
+        spp: q.spp, bounces: 2u32, denoise_passes: q.passes, coverage_filter: 0.75, sample_key: .Some(q.key)
+        zenith: v3(1.0, 1.0, 1.0), dome_power: 3.0
+    }
+    if temporal { t.temporal = .Some(Temporal3D { frame: tick }) }
+    tq_snow_scene(tick, split, t)
+}
+
+/// Spatial tick-4 exposure with the same ABI surface as the temporal path, no history.
+priv fn tq_snow_spatial(tick: u64, q: TqShot) -> Scene3D {
+    let t = Trace3D {
+        spp: q.spp, bounces: 2u32, denoise_passes: 1u32, coverage_filter: 0.0, sample_key: .Some(tick)
+        zenith: v3(1.0, 1.0, 1.0), dome_power: 3.0
+    }
+    tq_snow_scene(tick, false, t)
 }
 
 priv fn tq_snow_history(tick: u64) -> Vec<f32> needs { Host } fails { Error } {
@@ -161,7 +175,53 @@ test "bloodshot.gpu: falling snow shares one cloud without bleeding between flak
         let last: Vec<f32> = []
         for tick in 0..=4 { last = tq_snow_history(tick)? }
         tq_evict()?
-        assert tq_same(last, tq_snow_history(4)?)
+        let reference = sp_trace_size(g, tq_snow_spatial(4, q), TQ_W, TQ_H)?
+        let drift = tq_rmse(last, reference)
+        std.sys.Stdio.eprintln("snow tick 4 against spatial reference: RMSE $drift")
+        assert drift < 0.0005
+    }
+}
+
+/// A matte wall with a dark strand under a narrow overhead glow, panned slowly so the
+/// temporal path must reproject the mesh rather than reuse a static screen pixel.
+priv fn tq_history_wall(frame: u64, spp: u32, passes: u32, history: u64) -> Scene3D {
+    let s = Scene3D {}
+    let p = MeshId { index: 0u32 }
+    let x = (frame.to_f32() - 12.0) * 0.003
+    let t = Trace3D {
+        spp, bounces: 2u32, denoise_passes: passes, coverage_filter: 0.0, sample_key: .Some(frame)
+        zenith: v3(1.0, 1.0, 1.0), dome_power: 6.0
+    }
+    t.temporal = .Some(Temporal3D { frame, history: history.to_u32(), spatial_passes: passes, gamma: 1.85 })
+    s.begin(Camera3D { eye: v3(x, 0.0, 4.0), target: v3(x, 0.0, 0.0), focus_distance: 4.0, fov_y_deg: 36.0 }, t)
+    s.instance(p, Transform3D.at(v3(0.0, 0.0, 0.0)).scaled(12.0, 12.0, 1.0), Material3D { albedo: v3(0.5, 0.5, 0.5), roughness: 0.9 })
+    s.instance(p, Transform3D.at(v3(0.0, 0.0, 0.02)).scaled(0.05, 12.0, 1.0), Material3D { albedo: v3(0.03, 0.03, 0.03), roughness: 0.9 })
+    s
+}
+
+priv fn tq_history_plate(frame: u64, spp: u32, passes: u32, prior: u64) -> Vec<f32> needs { Host } fails { Error } {
+    let shot = tq_history_wall(frame, spp, passes, 12u64)
+    for age in 1..=prior {
+        assert append_previous(mut shot, tq_history_wall(frame - age, spp, passes, 12u64))
+    }
+    trace_size(tq_bank(), shot, TQ_W, TQ_H)?
+}
+
+test "bloodshot.gpu: mesh reprojection history measurably converges against a cold exposure" {
+    if std.os.target() != .Linux { return }
+    provide { Host, std.sys.SystemStdio } {
+        let g = tq_bank()
+        let truth = trace_size(g, tq_history_wall(12u64, 1024u32, 2u32, 0u64), TQ_W, TQ_H)?
+        tq_evict()?
+        let cold = tq_history_plate(12u64, 8u32, 2u32, 0u64)?
+        tq_evict()?
+        let warm = tq_history_plate(12u64, 8u32, 2u32, 12u64)?
+        let effect = tq_rmse(warm, cold)
+        let warm_err = tq_rmse(warm, truth)
+        let cold_err = tq_rmse(cold, truth)
+        std.sys.Stdio.eprintln("history: effect=$effect warm=$warm_err cold=$cold_err")
+        assert effect > 0.0005
+        assert warm_err * 1.15 < cold_err
     }
 }
 

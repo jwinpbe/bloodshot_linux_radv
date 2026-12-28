@@ -1,9 +1,12 @@
-/// Independent Linux/wgpu hardware-capable SphereCloud3D QA: snow lighting/shadow/motion-blur
-/// and sphere-cloud cache removal/re-addition. Never forces CPU so CI can run under wgpu.
+/// Independent Linux/wgpu hardware-capable SphereCloud3D QA: snow lighting/shadow/motion-blur,
+/// sphere-cloud cache removal/re-addition, distinct cloud materials, per-sphere tint,
+/// shadow-group/mask skip, and sphere-cloud replacement across renders.
+/// Each render test proves wgpu actually ran through a forced-wgpu child process.
 namespace bloodshot
 
 priv const SNOW_W: u32 = 192u32
 priv const SNOW_H: u32 = 128u32
+priv const SP_WGPU_ROLE: str = "BLOODSHOT_SPHERES_LINUX_ROLE"
 
 priv fn sp_trace_size(g: Geometry3D, s: Scene3D, w: u32, h: u32) -> Vec<f32> needs { Host } fails { Error } {
     let n = w.to_u64() * h.to_u64() * 4
@@ -33,6 +36,10 @@ priv fn sp_snow(fall: f32) -> Vec<f32> needs { Host } fails { Error } {
         albedo: v3(0.92, 0.95, 1.0), roughness: 0.85,
         subsurface: 0.6, subsurface_radius: v3(0.03, 0.035, 0.04),
     }
+    let flake_snow = Material3D {
+        albedo: v3(0.97, 0.985, 1.0), roughness: 0.72,
+        subsurface: 0.45, subsurface_radius: v3(0.025, 0.03, 0.035),
+    }
     let drift = SphereCloud3D {}
     let rng: u32 = 0x51ed_270bu32
     for row in 0..60u32 {
@@ -51,7 +58,7 @@ priv fn sp_snow(fall: f32) -> Vec<f32> needs { Host } fails { Error } {
             stretch: 0.7, axis: .Some(v3(0.0, 1.0, 0.0)),
         })
     }
-    s.sphere_cloud(flakes, Transform3D {}, snow)
+    s.sphere_cloud(flakes, Transform3D {}, flake_snow)
     sp_trace_size(g, s, SNOW_W, SNOW_H)?
 }
 
@@ -69,53 +76,275 @@ priv fn sp_box(buf: [f32], x0: u32, y0: u32, x1: u32, y1: u32) -> (f32, u32) {
     (sum / ((x1 - x0) * (y1 - y0)).to_f32(), lit)
 }
 
+priv fn sp_px_at(buf: [f32], w: u32, x: u32, y: u32) -> [f32; 4] {
+    let o = (y.to_u64() * w.to_u64() + x.to_u64()) * 4
+    [buf[o], buf[o + 1], buf[o + 2], buf[o + 3]]
+}
+
+priv fn sp_mean_red(buf: [f32]) -> f32 {
+    let n = buf.len() / 4
+    let sum: f32 = 0.0
+    for i in 0..n { sum += buf[i * 4] }
+    sum / n.to_f32()
+}
+
+/// Environment-lit wall scene with no hard shadows so material and tint colors stay unambiguous.
+priv fn sp_env_scene(spp: u32, bounces: u32) -> (Geometry3D, Scene3D, MeshId) {
+    let g = Geometry3D {}
+    let panel = g.add(Mesh3D.panel())
+    let s = Scene3D {}
+    s.begin(
+        Camera3D { eye: v3(0.0, 0.0, 4.0), target: v3(0.0, 0.0, 0.0), focus_distance: 4.0, fov_y_deg: 45.0 },
+        Trace3D {
+            sample_key: .Some(37u64), spp, bounces, denoise_passes: 0u32, firefly_limit: 0.0,
+            environment: v3(0.6, 0.6, 0.6),
+        },
+    )
+    s.instance(panel, Transform3D.at(v3(0.0, 0.0, -2.0)).scaled(12.0, 12.0, 1.0),
+        Material3D { albedo: v3(0.5, 0.5, 0.5), roughness: 0.9 })
+    (move g, move s, panel)
+}
+
+/// Narrow red panel-light scene where a black sphere cloud at (1,0,1) covers a wall at the origin.
+priv fn sp_shadow_red(ignore: u8, present: bool, group: u8) -> f32 needs { Host } fails { Error } {
+    let g = Geometry3D {}
+    let panel = g.add(Mesh3D.panel())
+    let s = Scene3D {}
+    s.begin(
+        Camera3D { eye: v3(0.0, 0.0, 4.0), target: v3(0.0, 0.0, 0.0), focus_distance: 4.0, fov_y_deg: 1.0 },
+        Trace3D { sample_key: .Some(71u64), spp: 16u32, bounces: 2u32, denoise_passes: 0u32, firefly_limit: 0.0 },
+    )
+    s.instance(panel, Transform3D {}.scaled(6.0, 6.0, 1.0),
+        Material3D { albedo: v3(0.8, 0.8, 0.8), roughness: 1.0, base_ior: 1.0 })
+    if present {
+        let cover = SphereCloud3D {}
+        cover.push(v3(1.0, 0.0, 1.0), 0.75)
+        s.sphere_cloud(cover, Transform3D {}, Material3D {
+            albedo: v3(0.0, 0.0, 0.0), roughness: 1.0,
+            shadow_group: group, camera_visible: false,
+        })
+    }
+    s.push_area_light(panel, AreaLight {
+        position: v3(2.0, 0.0, 2.0), target: v3(0.0, 0.0, 0.0), up: v3(0.0, 1.0, 0.0),
+        width: 0.8, height: 0.8, flux: v3(40.0, 0.0, 0.0), ignore,
+    })
+    let px = sp_trace_size(g, s, 8u32, 8u32)?
+    sp_mean_red(px.view_of())
+}
+
+/// Center pixel of an environment-only view, optionally with a cloud hidden from primary rays.
+priv fn sp_mask_center(present: bool, hidden: bool) -> [f32; 4] needs { Host } fails { Error } {
+    let g = Geometry3D {}
+    let panel = g.add(Mesh3D.panel())
+    let s = Scene3D {}
+    s.begin(
+        Camera3D { eye: v3(0.0, 0.0, 4.0), target: v3(0.0, 0.0, 0.0), focus_distance: 4.0, fov_y_deg: 45.0 },
+        Trace3D {
+            sample_key: .Some(41u64), spp: 4u32, bounces: 2u32, denoise_passes: 0u32,
+            firefly_limit: 0.0, environment: v3(0.6, 0.6, 0.6),
+        },
+    )
+    s.directional(panel, v3(0.0, 0.0, -1.0), 0.0, v3(0.0, 0.0, 0.0))
+    if present {
+        let cloud = SphereCloud3D {}
+        cloud.push(v3(0.0, 0.0, 0.0), 0.75)
+        s.sphere_cloud(cloud, Transform3D {}, Material3D {
+            albedo: v3(0.9, 0.1, 0.1), roughness: 0.8, camera_visible: !hidden,
+        })
+    }
+    let img = sp_trace_size(g, s, 16u32, 16u32)?
+    sp_px_at(img.view_of(), 16u32, 8u32, 8u32)
+}
+
+priv fn sp_snow_run() needs { Host, std.sys.Fs, ui.WindowHost } fails { Error } {
+    let still = sp_snow(0.0)?
+    let fall = sp_snow(0.3)?
+    assert sp_all_finite_nonneg(fall.view_of())
+    let rgba: Vec<u8> = []
+    for i in 0..fall.len() {
+        rgba.push(if i % 4 == 3 { 255u8 } else { (std.f32.sqrt(fall[i].min(1.0)) * 255.0).to_u8() })
+    }
+    std.sys.Fs.make_dir_all("target/snow-cloud") ?? ()
+    write_rgba_png(rgba.view_of(), SNOW_W.to_u64(), SNOW_H.to_u64(), ui.tokens.Theme.Dark, "target/snow-cloud/fall.png")?
+
+    // Open drift is bright. The snowball shades it to the left of its foot.
+    let (open, _) = sp_box(fall.view_of(), 120u32, 79u32, 180u32, 83u32)
+    let (shade, _) = sp_box(fall.view_of(), 50u32, 79u32, 72u32, 83u32)
+    assert open > 0.3 && shade < open * 0.35
+    // The key comes from the right, so that side of the snowball is the bright one.
+    let (day, _) = sp_box(fall.view_of(), 102u32, 58u32, 112u32, 68u32)
+    let (dusk, _) = sp_box(fall.view_of(), 79u32, 58u32, 86u32, 68u32)
+    assert day > 0.3 && dusk < day * 0.6
+    // A falling flake covers more pixels than a still one, each with less light, in the same total.
+    let (still_mean, still_lit) = sp_box(still.view_of(), 15u32, 4u32, 175u32, 40u32)
+    let (fall_mean, fall_lit) = sp_box(fall.view_of(), 15u32, 4u32, 175u32, 40u32)
+    assert still_lit > 0u32 && fall_lit > still_lit * 2u32
+    assert (fall_mean / still_mean - 1.0).abs() < 0.15
+    // Nothing between two streaks.
+    let (_, gap) = sp_box(fall.view_of(), 36u32, 4u32, 48u32, 40u32)
+    assert gap == 0u32
+}
+
+priv fn sp_leaves_run() needs { Host } fails { Error } {
+    let (g, s, _) = sp_base_scene(0u32, 4u32, 2u32)
+    let base = trace_size(g, s, SP_W, SP_H)?
+    let (gc, sc, _) = sp_base_scene(0u32, 4u32, 2u32)
+    let cloud = SphereCloud3D {}
+    cloud.push(v3(0.0, 0.0, 0.0), 0.75)
+    sc.sphere_cloud(cloud, Transform3D {}, Material3D { albedo: v3(0.9, 0.1, 0.1) })
+    let with_cloud = sp_trace(gc, sc)?
+    assert !sp_bits_equal(base.view_of(), with_cloud.view_of())
+    let after = trace_size(g, s, SP_W, SP_H)?
+    assert sp_bits_equal(base.view_of(), after.view_of())
+    // The same cloud, back on the device after a frame without it.
+    let again = sp_trace(gc, sc)?
+    assert sp_bits_equal(with_cloud.view_of(), again.view_of())
+}
+
+priv fn sp_shade_run() needs { Host } fails { Error } {
+    // Two clouds with distinct materials, plus per-sphere tint inside the second cloud.
+    let (g, s, _) = sp_env_scene(8u32, 2u32)
+    let blue = SphereCloud3D {}
+    blue.push(v3(-0.9, 0.0, 0.0), 0.45)
+    s.sphere_cloud(blue, Transform3D {}, Material3D {
+        albedo: v3(0.05, 0.12, 0.95), roughness: 0.75,
+    })
+    let tinted = SphereCloud3D {}
+    tinted.push_droplet(Droplet {
+        pos: v3(0.75, 0.0, 0.0), radius: 0.32, tint: v3(0.98, 0.03, 0.03),
+    })
+    tinted.push_droplet(Droplet {
+        pos: v3(0.75, 0.55, 0.0), radius: 0.22, tint: v3(0.03, 0.95, 0.05),
+    })
+    s.sphere_cloud(tinted, Transform3D {}, Material3D {
+        albedo: v3(0.95, 0.95, 0.95), roughness: 0.55,
+    })
+    let img = sp_trace_size(g, s, 48u32, 48u32)?
+    assert sp_all_finite_nonneg(img.view_of())
+    let lp = sp_px_at(img.view_of(), 48u32, 10u32, 24u32)
+    let rp = sp_px_at(img.view_of(), 48u32, 35u32, 24u32)
+    let gp = sp_px_at(img.view_of(), 48u32, 35u32, 15u32)
+    assert lp[2] > lp[0] * 3.0
+    assert rp[0] > rp[2] * 3.0
+    assert gp[1] > gp[0] * 3.0
+
+    // shadow_group skip on direct-light shadow connections through a sphere cloud:
+    // the matching group passes the light, a different group still blocks it.
+    let skipped = sp_shadow_red(7u8, true, 7u8)?
+    let blocked = sp_shadow_red(7u8, true, 8u8)?
+    assert skipped > 0.05
+    assert blocked < skipped * 0.03
+
+    // camera_visible: false sphere skip on primary rays (mask bit 0 cleared).
+    let hidden_px = sp_mask_center(true, true)?
+    let visible_px = sp_mask_center(true, false)?
+    assert hidden_px[0] > 0.55 && hidden_px[1] > 0.55 && hidden_px[2] > 0.55
+    assert visible_px[0] > visible_px[2] * 2.0
+    assert (visible_px[2] - hidden_px[2]).abs() > 0.2
+
+    // Swap one sphere cloud for another on the same Scene3D: the wgpu packet hierarchy
+    // must notice the new sphere version and replace its resident sphere buffers.
+    let (gv, sv, _) = sp_env_scene(6u32, 2u32)
+    let first_cloud = SphereCloud3D {}
+    first_cloud.push(v3(0.0, 0.0, 0.0), 0.75)
+    sv.sphere_cloud(first_cloud, Transform3D {}, Material3D {
+        albedo: v3(0.95, 0.05, 0.05), roughness: 0.8,
+    })
+    let first = sp_trace_size(gv, sv, 48u32, 48u32)?
+    let first_c = sp_px_at(first.view_of(), 48u32, 24u32, 24u32)
+    let first_wall = sp_px_at(first.view_of(), 48u32, 2u32, 2u32)
+    assert first_c[0] > first_c[2] * 2.0
+
+    sv.spheres.clear()
+    let second_cloud = SphereCloud3D {}
+    second_cloud.push(v3(0.95, 0.0, 0.0), 0.35)
+    sv.sphere_cloud(second_cloud, Transform3D {}, Material3D {
+        albedo: v3(0.05, 0.15, 0.95), roughness: 0.8,
+    })
+    let second = sp_trace_size(gv, sv, 48u32, 48u32)?
+    let second_c = sp_px_at(second.view_of(), 48u32, 24u32, 24u32)
+    let second_r = sp_px_at(second.view_of(), 48u32, 38u32, 24u32)
+    assert second_r[2] > second_r[0] * 2.0
+    for i in 0..3 { assert (second_c[i] - first_wall[i]).abs() < 0.08 }
+}
+
+priv fn sp_spawn_child(role: str) -> str
+    needs { std.sys.Env, std.sys.Process, std.sys.Stdio } fails { Error, std.sys.IoError } {
+    let cmd = std.sys.command("/usr/bin/env")
+    cmd.args = [
+        "-u", "BLOODSHOT_STRIP_PIXELS", "-u", "BLOODSHOT_BATCH_SPP", "-u", "BLOODSHOT_TRACE_FAULT",
+        "-u", "BLOODSHOT_AOV_DIR", "-u", "BLOODSHOT_TRACE", "-u", "BLOODSHOT_GPU_INFO",
+        "BLOODSHOT_TRACE=wgpu", "BLOODSHOT_GPU_INFO=1", "$SP_WGPU_ROLE=$role",
+    ]
+    cmd.args.push(std.sys.Process.self_path()?)
+    cmd.args.append_move(std.os.args())
+    let out = std.sys.Process.run_status(cmd)?
+    if !(out.status is std.sys.Exit.Code { code: 0u8 }) {
+        std.sys.Stdio.eprintln("spheres child $role: ${out.stdout}\n${out.stderr}")
+        fail err(ErrorKind.Host, "spheres child $role failed")
+    }
+    out.stderr
+}
+
+/// Runs the child half of a test. False in the parent.
+priv fn sp_wgpu_child() -> bool
+    needs { Host, std.sys.Fs, ui.WindowHost, std.sys.Env }
+    fails { Error } {
+    let role = std.sys.Env.var(SP_WGPU_ROLE) ?? ""
+    if role.is_empty() { return false }
+    if role == "snow" {
+        sp_snow_run()?
+        return true
+    }
+    if role == "leaves" {
+        sp_leaves_run()?
+        return true
+    }
+    if role == "shade" {
+        sp_shade_run()?
+        return true
+    }
+    fail err(ErrorKind.Host, "unknown spheres role: $role")
+}
+
 test "bloodshot.gpu: SphereCloud3D snow is lit, shadowed and blurred by its fall" {
     if std.os.target() is .Windows | .Wasm { return }
-    provide { Host, std.sys.SystemFs, ui.WindowHost } {
-        let still = sp_snow(0.0)?
-        let fall = sp_snow(0.3)?
-        assert sp_all_finite_nonneg(fall.view_of())
-        let rgba: Vec<u8> = []
-        for i in 0..fall.len() {
-            rgba.push(if i % 4 == 3 { 255u8 } else { (std.f32.sqrt(fall[i].min(1.0)) * 255.0).to_u8() })
+    provide { Host, std.sys.SystemFs, ui.WindowHost, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemStdio } {
+        if sp_wgpu_child()? { return }
+        if std.os.target() == .Linux && (std.sys.Env.var("BLOODSHOT_TRACE") ?? "") != "cpu" {
+            let log = sp_spawn_child("snow")?
+            assert log.contains("trace: wgpu ")
+            assert !log.contains("trace: CPU")
+            return
         }
-        std.sys.Fs.make_dir_all("target/snow-cloud") ?? ()
-        write_rgba_png(rgba.view_of(), SNOW_W.to_u64(), SNOW_H.to_u64(), ui.tokens.Theme.Dark, "target/snow-cloud/fall.png")?
-
-        // Open drift is bright. The snowball shades it to the left of its foot.
-        let (open, _) = sp_box(fall.view_of(), 120u32, 79u32, 180u32, 83u32)
-        let (shade, _) = sp_box(fall.view_of(), 50u32, 79u32, 72u32, 83u32)
-        assert open > 0.3 && shade < open * 0.35
-        // The key comes from the right, so that side of the snowball is the bright one.
-        let (day, _) = sp_box(fall.view_of(), 102u32, 58u32, 112u32, 68u32)
-        let (dusk, _) = sp_box(fall.view_of(), 79u32, 58u32, 86u32, 68u32)
-        assert day > 0.3 && dusk < day * 0.6
-        // A falling flake covers more pixels than a still one, each with less light, in the same total.
-        let (still_mean, still_lit) = sp_box(still.view_of(), 15u32, 4u32, 175u32, 40u32)
-        let (fall_mean, fall_lit) = sp_box(fall.view_of(), 15u32, 4u32, 175u32, 40u32)
-        assert still_lit > 0u32 && fall_lit > still_lit * 2u32
-        assert (fall_mean / still_mean - 1.0).abs() < 0.15
-        // Nothing between two streaks.
-        let (_, gap) = sp_box(fall.view_of(), 36u32, 4u32, 48u32, 40u32)
-        assert gap == 0u32
+        sp_snow_run()?
     }
 }
 
 test "bloodshot.gpu: SphereCloud3D leaves with the frame that stops submitting it" {
     if std.os.target() is .Windows | .Wasm { return }
-    provide { Host } {
-        let (g, s, _) = sp_base_scene(0u32, 4u32, 2u32)
-        let base = trace_size(g, s, SP_W, SP_H)?
-        let (gc, sc, _) = sp_base_scene(0u32, 4u32, 2u32)
-        let cloud = SphereCloud3D {}
-        cloud.push(v3(0.0, 0.0, 0.0), 0.75)
-        sc.sphere_cloud(cloud, Transform3D {}, Material3D { albedo: v3(0.9, 0.1, 0.1) })
-        let with_cloud = sp_trace(gc, sc)?
-        assert !sp_bits_equal(base.view_of(), with_cloud.view_of())
-        let after = trace_size(g, s, SP_W, SP_H)?
-        assert sp_bits_equal(base.view_of(), after.view_of())
-        // The same cloud, back on the device after a frame without it.
-        let again = sp_trace(gc, sc)?
-        assert sp_bits_equal(with_cloud.view_of(), again.view_of())
+    provide { Host, std.sys.SystemFs, ui.WindowHost, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemStdio } {
+        if sp_wgpu_child()? { return }
+        if std.os.target() == .Linux && (std.sys.Env.var("BLOODSHOT_TRACE") ?? "") != "cpu" {
+            let log = sp_spawn_child("leaves")?
+            assert log.contains("trace: wgpu ")
+            assert !log.contains("trace: CPU")
+            return
+        }
+        sp_leaves_run()?
+    }
+}
+
+test "bloodshot.gpu: sphere clouds keep distinct materials, tints, shadow-group skip and versioned swaps" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { Host, std.sys.SystemFs, ui.WindowHost, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemStdio } {
+        if sp_wgpu_child()? { return }
+        if std.os.target() == .Linux && (std.sys.Env.var("BLOODSHOT_TRACE") ?? "") != "cpu" {
+            let log = sp_spawn_child("shade")?
+            assert log.contains("trace: wgpu ")
+            assert !log.contains("trace: CPU")
+            return
+        }
+        sp_shade_run()?
     }
 }

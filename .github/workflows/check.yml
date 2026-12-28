@@ -224,7 +224,7 @@ jobs:
           # open_headless_for/ui.WindowHost succeeds in guards, spheres, and
           # session tests even under BLOODSHOT_TRACE=cpu).
           # pathtrace_linux_aov_tests.blood is left out of this CPU-only step
-          # because two of its tests force BLOODSHOT_TRACE=wgpu.
+          # because one of its tests forces BLOODSHOT_TRACE=wgpu.
           ./scripts/bloodshot test \
             --only src/verify/scene/scene3d_material_tests.blood \
             --only src/verify/scene/scene3d_mat_ext_tests.blood \
@@ -243,6 +243,13 @@ jobs:
             --only src/host/tests/pathtrace_temporal_qa_tests.blood \
             --only src/host/tests/pathtrace_telephoto_tests.blood \
             --only src/host/tests/pathtrace_linux_photon_tests.blood \
+            --only src/host/image/flash_limit_tests.blood \
+            --only src/host/image/image_diff_tests.blood \
+            --only src/host/measure/sheet_cli_tests.blood \
+            --only src/host/capture/blur_config_ext_tests.blood \
+            --only src/host/tests/pathtrace_thin_tests.blood \
+            --only src/host/tests/pathtrace_photon_tests.blood \
+            --only src/host/tests/pathtrace_linux_wgpu_fallback_tests.blood \
             --only src/host/tests/session_tests.blood
 
       - name: Run wgpu tile policy and lavapipe fault-injection tests
@@ -258,7 +265,12 @@ jobs:
           # On llvmpipe, hardware-only auto-adapter checks skip and fault sweeps run
           # one representative pass per kind.
           ./scripts/bloodshot test --only src/host/tests/pathtrace_wgpu_tile_tests.blood
-          BLOODSHOT_TRACE=wgpu ./scripts/bloodshot test --only src/host/tests/pathtrace_spheres_linux_tests.blood
+          BLOODSHOT_TRACE=wgpu ./scripts/bloodshot test \
+            --only src/host/tests/pathtrace_spheres_linux_tests.blood \
+            --only src/host/tests/pathtrace_telephoto_tests.blood \
+            --only src/host/tests/pathtrace_thin_tests.blood \
+            --only src/host/tests/pathtrace_shadow_group_tests.blood \
+            --only src/host/tests/pathtrace_dynmesh_tests.blood
 
       - name: Verify Linux C sources syntax (C23, warnings fatal)
         shell: bash

@@ -115,7 +115,88 @@ priv fn dm_evict_resident_bank() needs { Host } fails { Error } {
     let s = Scene3D {}
     s.begin(dm_cam(), Trace3D { sample_key: .Some(1u64), spp: 1u32, bounces: 1u32, denoise_passes: 0u32 })
     s.instance(p, Transform3D {}, Material3D { emission: v3(0.1, 0.1, 0.1) })
-    let _ = trace_size(g, s, 4u32, 4u32)?
+    // Stage through the film/canvas scene path (canvas.c stage_plate), not the
+    // sensor scene, so Linux wgpu replaces the resident film-scene bank.
+    if Host.canvas_scene3d(g.vertices, g.indices, g.spans, g.maps, s.params) == 0 {
+        fail err(ErrorKind.Host, host_err_text(HostErrorChannel.Canvas, "dynmesh resident bank eviction failed"))
+    }
+}
+
+priv const DM_WGPU_ROLE: str = "BLOODSHOT_DYN_MESH_ROLE"
+
+/// Runs the Linux wgpu parent/child handshake. False in the parent.
+priv fn dm_wgpu_child() -> bool
+    needs { Host, ui.WindowHost, std.sys.Env }
+    fails { Error } {
+    let role = std.sys.Env.var(DM_WGPU_ROLE) ?? ""
+    if role.is_empty() { return false }
+    if role == "multi" {
+        dm_multi_dynamic_run()?
+        return true
+    }
+    fail err(ErrorKind.Host, "unknown dynmesh role: $role")
+}
+
+priv fn dm_spawn_child(role: str) -> str
+    needs { std.sys.Env, std.sys.Process, std.sys.Stdio } fails { Error, std.sys.IoError } {
+    let cmd = std.sys.command("/usr/bin/env")
+    cmd.args = [
+        "-u", "BLOODSHOT_STRIP_PIXELS", "-u", "BLOODSHOT_BATCH_SPP", "-u", "BLOODSHOT_TRACE_FAULT",
+        "-u", "BLOODSHOT_AOV_DIR", "-u", "BLOODSHOT_TRACE", "-u", "BLOODSHOT_GPU_INFO",
+        "BLOODSHOT_TRACE=wgpu", "BLOODSHOT_GPU_INFO=1", "$DM_WGPU_ROLE=$role",
+    ]
+    cmd.args.push(std.sys.Process.self_path()?)
+    cmd.args.append_move(std.os.args())
+    let out = std.sys.Process.run_status(cmd)?
+    if !(out.status is std.sys.Exit.Code { code: 0u8 }) {
+        std.sys.Stdio.eprintln("dynmesh child $role: ${out.stdout}\n${out.stderr}")
+        fail err(ErrorKind.Host, "dynmesh child $role failed")
+    }
+    out.stderr
+}
+
+priv fn dm_multi_dynamic_run() needs { Host, ui.WindowHost } fails { Error } {
+    let bank = Geometry3D {}
+    let wall = bank.add(Mesh3D.panel())
+    let a = bank.add_dynamic_mesh(dm_grid_mesh(12, 12, 0.5, 0.4), false)?
+    let _ = bank.add(Mesh3D.panel())
+    let b = bank.add_dynamic_mesh(dm_grid_mesh(12, 12, 0.5, 0.4), true)?
+    let c = bank.add_dynamic_mesh(dm_grid_mesh(12, 12, 0.5, 0.4), false)?
+    let d = bank.add_dynamic_mesh(dm_grid_mesh(12, 12, 0.5, 0.4), true)?
+    let _ = bank.add(Mesh3D.panel())
+    let src = WaveGridSource { nx: 12, ny: 12, width: 0.5, height: 0.4, shift_x: 0.32, amp_z: 0.08 }
+    let sc = Scene<MultiDynRig> {
+        title: "MultiDyn"
+        spec: dm_spec(96u32, 64u32)
+        duration_ns: NS_PER_S * 2
+        tl: CompiledTimeline { tracks: [], segs: [], beats: [], duration_ns: NS_PER_S * 2 }
+        geometry: move bank
+        rig: MultiDynRig { wall, a, b, c, d, src }
+        audio: []
+    }
+    let sh = open_headless_for(sc.spec, sc.title, sc.fonts, sc.images)?
+    defer sh.close()
+    let h = EvalHarness.new(sc)
+    let lx = PostScratch.new()
+    let size = sc.spec.frame_bytes()
+
+    sc.rig.t_ns = 0; sc.rig.pose_a = true
+    let f0 = dm_render_one(sc, 0, mut sh, mut h, mut lx)?
+    sc.rig.t_ns = NS_PER_S; sc.rig.pose_a = true
+    let f1 = dm_render_one(sc, 0, mut sh, mut h, mut lx)?
+    // All four quadrants (two 1-pose + two 2-pose dynamic meshes) must visibly move.
+    assert dm_quad_diff(f0, f1, 96, TestRoi { x0: 0, y0: 0, x1: 48, y1: 32 }) > 20
+    assert dm_quad_diff(f0, f1, 96, TestRoi { x0: 48, y0: 0, x1: 96, y1: 32 }) > 20
+    assert dm_quad_diff(f0, f1, 96, TestRoi { x0: 0, y0: 32, x1: 48, y1: 64 }) > 20
+    assert dm_quad_diff(f0, f1, 96, TestRoi { x0: 48, y0: 32, x1: 96, y1: 64 }) > 20
+
+    // Revert mesh `a` to rest pose while b/c/d remain posed; must match a cold render bit-for-bit.
+    sc.rig.pose_a = false
+    let reverted_warm = dm_render_one(sc, 0, mut sh, mut h, mut lx)?
+    dm_evict_resident_bank()?
+    let reverted_cold = dm_render_one(sc, 0, mut sh, mut h, mut lx)?
+    assert dm_diff_bytes(reverted_warm, reverted_cold, size) == 0
+    assert dm_diff_bytes(f1, reverted_warm, size) > 20
 }
 
 @derive(Copy)
@@ -354,48 +435,15 @@ test "bloodshot.gpu: 40k-vertex deforming mesh renders 1-pose and 2-pose shutter
 }
 
 test "bloodshot.gpu: multiple dynamic meshes in one frame interleave with static meshes and revert cleanly" {
-    provide { Host, ui.WindowHost } {
-        let bank = Geometry3D {}
-        let wall = bank.add(Mesh3D.panel())
-        let a = bank.add_dynamic_mesh(dm_grid_mesh(12, 12, 0.5, 0.4), false)?
-        let _ = bank.add(Mesh3D.panel())
-        let b = bank.add_dynamic_mesh(dm_grid_mesh(12, 12, 0.5, 0.4), true)?
-        let c = bank.add_dynamic_mesh(dm_grid_mesh(12, 12, 0.5, 0.4), false)?
-        let d = bank.add_dynamic_mesh(dm_grid_mesh(12, 12, 0.5, 0.4), true)?
-        let _ = bank.add(Mesh3D.panel())
-        let src = WaveGridSource { nx: 12, ny: 12, width: 0.5, height: 0.4, shift_x: 0.32, amp_z: 0.08 }
-        let sc = Scene<MultiDynRig> {
-            title: "MultiDyn"
-            spec: dm_spec(96u32, 64u32)
-            duration_ns: NS_PER_S * 2
-            tl: CompiledTimeline { tracks: [], segs: [], beats: [], duration_ns: NS_PER_S * 2 }
-            geometry: move bank
-            rig: MultiDynRig { wall, a, b, c, d, src }
-            audio: []
+    provide { Host, ui.WindowHost, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemStdio } {
+        if dm_wgpu_child()? { return }
+        if std.os.target() == .Linux && (std.sys.Env.var("BLOODSHOT_TRACE") ?? "") != "cpu" {
+            let log = dm_spawn_child("multi")?
+            assert log.contains("trace: wgpu ")
+            assert !log.contains("trace: CPU")
+            return
         }
-        let sh = open_headless_for(sc.spec, sc.title, sc.fonts, sc.images)?
-        defer sh.close()
-        let h = EvalHarness.new(sc)
-        let lx = PostScratch.new()
-        let size = sc.spec.frame_bytes()
-
-        sc.rig.t_ns = 0; sc.rig.pose_a = true
-        let f0 = dm_render_one(sc, 0, mut sh, mut h, mut lx)?
-        sc.rig.t_ns = NS_PER_S; sc.rig.pose_a = true
-        let f1 = dm_render_one(sc, 0, mut sh, mut h, mut lx)?
-        // All four quadrants (two 1-pose + two 2-pose dynamic meshes) must visibly move.
-        assert dm_quad_diff(f0, f1, 96, TestRoi { x0: 0, y0: 0, x1: 48, y1: 32 }) > 20
-        assert dm_quad_diff(f0, f1, 96, TestRoi { x0: 48, y0: 0, x1: 96, y1: 32 }) > 20
-        assert dm_quad_diff(f0, f1, 96, TestRoi { x0: 0, y0: 32, x1: 48, y1: 64 }) > 20
-        assert dm_quad_diff(f0, f1, 96, TestRoi { x0: 48, y0: 32, x1: 96, y1: 64 }) > 20
-
-        // Revert mesh `a` to rest pose while b/c/d remain posed; must match a cold render bit-for-bit.
-        sc.rig.pose_a = false
-        let reverted_warm = dm_render_one(sc, 0, mut sh, mut h, mut lx)?
-        dm_evict_resident_bank()?
-        let reverted_cold = dm_render_one(sc, 0, mut sh, mut h, mut lx)?
-        assert dm_diff_bytes(reverted_warm, reverted_cold, size) == 0
-        assert dm_diff_bytes(f1, reverted_warm, size) > 20
+        dm_multi_dynamic_run()?
     }
 }
 

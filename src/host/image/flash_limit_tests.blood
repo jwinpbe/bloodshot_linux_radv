@@ -678,3 +678,74 @@ test "image.flash_limit: --mode contrast damps full-frame and localized 8-bit/16
         assert run_qa_args(["--frames", out16.clone(), "--fps", "10", "--max-flashes", "2", "--strict-peak", "--json"]) == 0u8
     }
 }
+
+priv fn write_png16_rgb_2x1(
+    path: str, samples: [u16; 6], gama: u32, trns: bool,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let raw: Vec<u8> = []
+    raw.push(0u8)
+    for i in 0..6u64 {
+        raw.push((samples[i] >> 8).to_u8())
+        raw.push((samples[i] & 0xFFu16).to_u8())
+    }
+    let z = std.compress.deflate.deflate_zlib_level(raw.view_of(), 6u8)
+    let out: Vec<u8> = []
+    let sig: [u8; 8] = [137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8]
+    out.push_bytes(sig)
+    let ihdr: [u8; 13] = [0u8, 0u8, 0u8, 2u8, 0u8, 0u8, 0u8, 1u8, 16u8, 2u8, 0u8, 0u8, 0u8]
+    append_png_chunk(mut out, [73u8, 72u8, 68u8, 82u8], ihdr)
+    if gama > 0u32 {
+        let g: Vec<u8> = []
+        write_be32_word(mut g, gama)
+        append_png_chunk(mut out, [103u8, 65u8, 77u8, 65u8], g.view_of())
+    }
+    if trns {
+        let t: [u8; 6] = [0x12u8, 0x34u8, 0x56u8, 0x78u8, 0x9Au8, 0xBCu8]
+        append_png_chunk(mut out, [116u8, 82u8, 78u8, 83u8], t)
+    }
+    append_png_chunk(mut out, [73u8, 68u8, 65u8, 84u8], z.view_of())
+    let empty: [u8; 0] = []
+    append_png_chunk(mut out, [73u8, 69u8, 78u8, 68u8], empty)
+    std.sys.Fs.write(path, out)?
+}
+
+test "image.flash_limit: 16-bit PNG decode rounds, expands tRNS alpha, and color-manages gAMA=1.0" {
+    provide { std.sys.SystemFs, Host } {
+        let (pid, nonce) = std.sys.Fs.temp_seed("png16-decode")
+        let root = "target/png16-decode-${pid}-${nonce}"
+        let flavor = std.path.host_flavor()
+        std.sys.Fs.make_dir_all(root)?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+
+        // Untagged 16-bit RGB keeps the custom rounding path: 0x00FF->1, 0xABCD->171, 0x8000->128.
+        let untagged = std.path.join_in(flavor, root, "untagged.png")
+        write_png16_rgb_2x1(untagged, [
+            0x00FFu16, 0xABCDu16, 0x8000u16, 0x1234u16, 0x5678u16, 0x9ABCu16,
+        ], 0u32, false)?
+        let dec = decode_image_rgba(untagged)?
+        assert dec.width == 2u32 && dec.height == 1u32
+        assert dec.rgba[0] == 1u8 && dec.rgba[1] == 171u8 && dec.rgba[2] == 128u8 && dec.rgba[3] == 255u8
+        assert dec.rgba[4] == 18u8 && dec.rgba[5] == 86u8 && dec.rgba[6] == 154u8 && dec.rgba[7] == 255u8
+
+        // 16-bit tRNS key (0x1234,0x5678,0x9ABC) maps to alpha 0; the other pixel stays opaque.
+        let trns = std.path.join_in(flavor, root, "trns.png")
+        write_png16_rgb_2x1(trns, [
+            0x00FFu16, 0xABCDu16, 0x8000u16, 0x1234u16, 0x5678u16, 0x9ABCu16,
+        ], 0u32, true)?
+        let dec_t = decode_image_rgba(trns)?
+        assert dec_t.rgba[3] == 255u8 && dec_t.rgba[7] == 0u8
+        let rgb_t = load_rgb_image(trns)?
+        assert rgb_t.width == 2u32 && rgb_t.rgb[0] == 1u8 && rgb_t.rgb[3] == 18u8
+
+        // gAMA=1.0 falls back to libpng's simplified path: linear 0x8000 decodes to sRGB ~186.
+        let gama = std.path.join_in(flavor, root, "gama.png")
+        write_png16_rgb_2x1(gama, [
+            0x8000u16, 0x8000u16, 0x8000u16, 0x8000u16, 0x8000u16, 0x8000u16,
+        ], 100000u32, false)?
+        let dec_g = decode_image_rgba(gama)?
+        assert dec_g.rgba[0] >= 184u8 && dec_g.rgba[0] <= 188u8
+        assert dec_g.rgba[1] >= 184u8 && dec_g.rgba[1] <= 188u8
+        assert dec_g.rgba[2] >= 184u8 && dec_g.rgba[2] <= 188u8
+        assert dec_g.rgba[3] == 255u8
+    }
+}
