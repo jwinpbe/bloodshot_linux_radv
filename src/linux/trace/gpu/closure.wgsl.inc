@@ -20,7 +20,7 @@ fn grid(k:u32,xy:vec2f)->vec2f {
 }
 fn energy(v:vec3f,rough:f32,aniso:f32)->vec2f {
     let xy=vec2f(sqrt(saturate(v.z)),saturate(rough))*27.;
-    if(aniso==0.) {return grid(0u,xy);}
+    if(!hasAniso || aniso==0.) {return grid(0u,xy);}
     let aspect=sqrt(1.-.92*abs(aniso));
     let s=saturate((1.-aspect)/(1.-sqrt(.08)))*9.;
     let t=saturate(sq(select(v.x,v.y,aniso<0.))/max(1.e-7,dot(v.xy,v.xy)))*4.;
@@ -50,7 +50,7 @@ fn finish(id:u32,s:Surface,view:vec3f)->Closure {
     l.coatView.z=max(.00001,l.coatView.z);
     l.remaining=vec3f(1);
     l.kind=m.finish.w;
-    l.diffuseRough=select(0.,saturate(m.surface.y),inst);
+    l.diffuseRough=select(0.,saturate(m.surface.y),hasDiffuseRough && inst);
     if(l.kind<0.) {
         let aniso=m.optic.x;
         let a=sqrt(1.-.92*abs(aniso));
@@ -67,7 +67,7 @@ fn finish(id:u32,s:Surface,view:vec3f)->Closure {
         l.alpha=vec2f(s.rough,n);
         return l;
     }
-    l.through=max(0.,m.lamp.z);
+    l.through=select(0.,max(0.,m.lamp.z),hasBackTrans);
     var under=peak(l.kd);
     if(hasGloss) {
         let n=m.film.w;
@@ -98,11 +98,15 @@ fn finish(id:u32,s:Surface,view:vec3f)->Closure {
         l.kd*=1.-s.metal;
         under=peak(l.kd);
         if(peak(l.f0)>0. || l.tail>0. || l.coat>0.) {
-            let aniso=m.optic.x;
-            let a=sqrt(1.-.92*abs(aniso));
-            let axis=max(vec2f(.0004),alpha*vec2f(1./a,a));
-            l.alpha=select(axis,axis.yx,aniso<0.);
-            let e=energy(l.view,rough,aniso);
+            if(!hasAniso) {
+                l.alpha=vec2f(max(.0004,alpha));
+            } else {
+                let aniso=m.optic.x;
+                let a=sqrt(1.-.92*abs(aniso));
+                let axis=max(vec2f(.0004),alpha*vec2f(1./a,a));
+                l.alpha=select(axis,axis.yx,aniso<0.);
+            }
+            let e=energy(l.view,rough,select(0.,m.optic.x,hasAniso));
             l.boost=1.+l.f0*((1.-e.x)/max(.0001,e.x));
             let albedo=l.boost*(l.f0*e.x+(1.-l.f0)*(l.tail*e.y));
             // Only the dielectric share sits above the (1 - metallic) diffuse substrate.
@@ -164,7 +168,7 @@ fn eonG(mu:f32)->f32 {
     return (t1+t2)/pi;
 }
 fn eonDiffuse(rho:vec3f,rough:f32,l:vec3f,v:vec3f,nl:f32,nv:f32)->vec3f {
-    if(rough<=0.) {return rho*(nl/pi);}
+    if(!hasDiffuseRough || rough<=0.) {return rho*(nl/pi);}
     let r=saturate(rough);
     let c1=.5-2./(3.*pi);
     let c2=2./3.-28./(15.*pi);
@@ -231,7 +235,7 @@ fn evaluate(l:Closure,world:vec3f,axes:mat3x3f)->Eval {
             let fd=mix(l.f0Diel,vec3f(1),l.tailDiel*p5);
             let diffScale=min(1.-fd,l.remaining);
             e.pdf+=l.ps*pdf;
-            if(l.diffuseRough>0.) {
+            if(hasDiffuseRough && l.diffuseRough>0.) {
                 e.matte=eonDiffuse(l.kd,l.diffuseRough,d,l.view,d.z,l.view.z)*diffScale*(1.-l.through)*coat;
             } else {
                 e.matte=l.kd*diffScale*diffuse*coat;
@@ -246,7 +250,7 @@ fn evaluate(l:Closure,world:vec3f,axes:mat3x3f)->Eval {
                 e.spec=mix(e.spec,coat*(pile*d.z/(4.*(d.z+nv-d.z*nv))),w);
             }
         } else {
-            if(d.z>0. && l.diffuseRough>0.) {
+            if(hasDiffuseRough && d.z>0. && l.diffuseRough>0.) {
                 e.matte=eonDiffuse(l.kd,l.diffuseRough,d,l.view,d.z,l.view.z)*l.remaining*(1.-l.through);
             }
             if(hasC) {e.matte*=coat;}

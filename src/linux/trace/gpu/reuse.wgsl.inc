@@ -23,7 +23,8 @@ fn support(s:Surface,l:Closure)->u32 {
            (u32(l.through>0.)<<8u) | (u32(l.through==1.)<<9u);
 }
 @compute @workgroup_size(8,8)
-fn seed(@builtin(global_invocation_id) id:vec3u) {
+fn seed(@builtin(global_invocation_id) id:vec3u,@builtin(local_invocation_index) lane:u32) {
+    wgLane=lane;
     if(id.x>=cam.size.x || id.y>=cam.diRows) {return;}
     let p=vec2u(id.x,id.y+cam.diOrigin);
     reservoirs(p);

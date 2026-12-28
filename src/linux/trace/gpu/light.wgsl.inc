@@ -10,7 +10,7 @@ fn skyCell(i:u32,dir:vec3f)->Light {
 }
 fn escapeDirect(d:vec3f,pdf:f32)->vec3f {
     var sky=vec3f(0);
-    if(cam.envP>0.) {
+    if(hasEnv && cam.envP>0.) {
         let u=fract(.5+(cam.env.z-atan2(d.x,d.z))/tau);
         let v=acos(clamp(d.y,-1.,1.))/pi;
         let q=min(cam.skySize-1u,vec2u(vec2f(u,v)*vec2f(cam.skySize)));
@@ -30,7 +30,7 @@ fn escapeDirect(d:vec3f,pdf:f32)->vec3f {
 fn escape(d:vec3f,pdf:f32,back:u32)->vec3f {
     var sky=cam.sky.xyz+cam.dome.xyz*pow(saturate(d.y),cam.dome.w);
     if(back!=none) {sky=aux[back].xyz;}
-    else if(cam.envP>0.) {
+    else if(hasEnv && cam.envP>0.) {
         let u=fract(.5+(cam.env.z-atan2(d.x,d.z))/tau);
         let v=acos(clamp(d.y,-1.,1.))/pi;
         let q=min(cam.skySize-1u,vec2u(vec2f(u,v)*vec2f(cam.skySize)));
@@ -74,7 +74,7 @@ fn panelPdf(id:u32,d:vec3f,dist:f32)->f32 {
 fn pointFlux(m:Object,outgoing:vec3f,d2:f32)->vec3f {
     var cone=1.;
     if(m.cone.y>=0.) {cone=smoothstep(m.cone.y,m.cone.x,dot(outgoing,m.z.xyz));}
-    if(hasMaps && m.lamp.y>0.) {
+    if(hasFullMaps && m.lamp.y>0.) {
         // Match IesProfile.to_map: theta from nadir (+z) in [0,pi] -> v, phi = atan2(y,x) -> u.
         let v=acos(clamp(dot(outgoing,m.z.xyz),-1.,1.))/pi;
         let lx=dot(outgoing,m.x.xyz);let ly=dot(outgoing,m.y.xyz);
@@ -104,7 +104,7 @@ fn emitted(id:u32,p:vec3f,dir:vec3f)->vec3f {
         let x=dot(unit(m.x.xyz),dir)/z;let y=dot(unit(m.y.xyz),dir)/z;
         if(m.cone.z>0.) {let e=min(.012,m.cone.z*.1);k*=1.-smoothstep(m.cone.z-e,m.cone.z,abs(x));}
         if(m.cone.w>0.) {let e=min(.012,m.cone.w*.1);k*=1.-smoothstep(m.cone.w-e,m.cone.w,abs(y));}
-        if(hasMaps && m.lamp.y!=0.) {
+        if(hasFullMaps && m.lamp.y!=0.) {
             let radius=sqrt(1.-sq(m.cone.y))/m.cone.y;
             let uv=.5+vec2f(x,-y)*(.5/radius);
             let index=u32(m.lamp.y);
@@ -117,7 +117,7 @@ fn emitted(id:u32,p:vec3f,dir:vec3f)->vec3f {
 }
 fn propose(p:vec3f,a:f32,b:f32,u:f32,last:bool,pilot:bool)->Light {
     var low=0u;
-    if(u<cam.envP || cam.envP==1.) {
+    if(hasEnv && (u<cam.envP || cam.envP==1.)) {
         var end=cam.skySize.x*cam.skySize.y;
         while(low+1u<end) {
             let mid=(low+end)/2u;
@@ -237,21 +237,17 @@ fn connect(pick:Candidate,scale:f32,time:f32,key:u32,s:Surface,l:Closure)->Split
     var start=0.;
     if(hasFiber && l.fiber) {start=fiberExit(s,l.id,ray,time,pick.distance,2u);}
     var vis=vec3f(1);
-    var skipped=false;
     if(hasStar && pick.star!=none) {
         let h=traverse(ray,time,nearestShadow,start,far);
         if(h.id!=pick.star) {return Split();}
         vis*=coronaT(objects[pick.star],ray,h.t,key+4u);
-    } else {
-        let hit=visibilitySkipped(ray,pick.distance,time,start,pick.skip);
-        vis=hit.xyz;
-        skipped=hit.w>0.;
-    }
+    } else {vis=visibilityFrom(ray,pick.distance,time,start,pick.skip);}
     if(peak(vis)<=0.) {return Split();}
     var flux=pick.flux;
     var diff=pick.diff;
     // A BSDF continuation ray stops on an ignored shadow_group occluder, so NEE owns the full weight.
-    if(skipped) {
+    if(pick.skip!=0u && min(pick.misW,pick.diffW)<1. &&
+       occluded(ray,time,start,pick.distance*(1.-1./262144.),pick.skip,true)) {
         if(pick.diffW==pick.misW) {
             if(pick.misW>1.e-12 && pick.misW<1.) {
                 flux/=pick.misW;

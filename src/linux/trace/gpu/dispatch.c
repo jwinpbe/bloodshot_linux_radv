@@ -68,12 +68,17 @@ static const char kernels[]={
 #embed "path.wgsl.inc"
 ,0};
 
-enum { MapsOn=1, GlossOn=2, GlassOn=4, DetailOn=8, CoatOn=16, AirOn=32, DiOn=64, GridOn=128,
-       PaneOn=256, StarOn=512, PaintOn=1024, LocalOn=2048, SkinOn=4096, FiberOn=8192, FuzzOn=16384, PomOn=32768, Paged=65536,
-           FireOn=131072, MediaOn=262144, Cache=12 };
+enum : uint64_t {
+  MapsOn=1u<<0, GlossOn=1u<<1, GlassOn=1u<<2, DetailOn=1u<<3, CoatOn=1u<<4, AirOn=1u<<5, DiOn=1u<<6, GridOn=1u<<7,
+  PaneOn=1u<<8, StarOn=1u<<9, PaintOn=1u<<10, FogOn=1u<<11, SkinOn=1u<<12, FiberOn=1u<<13, FuzzOn=1u<<14, PomOn=1u<<15,
+  TransShadowOn=1u<<16, SolidGlassOn=1u<<17, FullMapsOn=1u<<18, MotionOn=1u<<19, SrtOn=1u<<20, ThinFilmOn=1u<<21,
+  EnvOn=1u<<22, AnisoOn=1u<<23, DiffuseRoughOn=1u<<24, CoatTintOn=1u<<25, BackTransOn=1u<<26, MistOn=1u<<27,
+  ContactOn=1u<<28, Paged=1u<<29, FireOn=1u<<30, MediaOn=1u<<31
+};
+enum { Cache=12 };
 typedef struct {
   uint64_t used;
-  unsigned key;
+  uint64_t key;
   WGPUComputePipeline path,seed,bake;
 } Kernels;
 typedef struct {
@@ -117,41 +122,62 @@ static SharedCache *cache_get(uint64_t epoch) {
   return sc;
 }
 
-static unsigned capability(const Exposure *e) {
+static uint64_t capability(const Exposure *e) {
   const World *w=e->world;
   const float *c=w->c;
-  unsigned key=0;
+  uint64_t key=0;
   if (c[BS_CAM_DI_CANDIDATES]) key|=DiOn;
   if (c[BS_CAM_PROBE_ITERS]) key|=GridOn;
-  if (w->mists || w->contact_range || w->fog0.x>0.f) key|=LocalOn;
+  if (w->fog0.x>0.f) key|=FogOn;
+  if (w->mists) key|=MistOn;
+  if (w->contact_range) key|=ContactOn;
+  if (w->env_p>0.f) key|=EnvOn;
   if (c[BS_CAM_AIR_SIGMA_S] || c[BS_CAM_AIR_SIGMA_A]) key|=AirOn;
+  if (c[BS_CAM_CLOSE_TAN_HALF_FOV] || w->bank->deform) key|=MotionOn;
   for (unsigned j=0;j<w->count;j++) {
-    const Material *m=&w->objects[j].m;
-    if (w->bank->meshes[w->objects[j].mesh].span.count&PaintBit) key|=PaintOn;
+    const Object *o=w->objects+j;
+    const Material *m=&o->m;
+    if (o->moves) {
+      key|=MotionOn;
+      if (m->close_origin.w==BS_MOTION_SRT) key|=SrtOn;
+    }
+    if (w->bank->meshes[o->mesh].span.count&PaintBit) key|=PaintOn;
     if (m->finish.w==BS_DRAW_FOG) continue;
     if (m->finish.w==BS_DRAW_PLUME) { key|=FireOn; continue; }
     if (m->finish.w==BS_DRAW_STAR) key|=StarOn;
-    if (m->finish.w==BS_DRAW_OPTICAL_SHELL) key|=PaneOn;
-    if (m->finish.w==BS_DRAW_INSTANCE && ((uint32_t)m->origin.w&BS_DRAW_TRANSPARENT_SHADOWS_BIT)) key|=PaneOn;
+    if (m->finish.w==BS_DRAW_OPTICAL_SHELL) { key|=PaneOn; if (m->film.x>0) key|=ThinFilmOn; }
+    if (m->finish.w==BS_DRAW_INSTANCE && ((uint32_t)m->origin.w&BS_DRAW_TRANSPARENT_SHADOWS_BIT)) key|=TransShadowOn;
     if (m->finish.w==BS_DRAW_PANE) {
       key|=PaneOn;
-      if (m->maps.z) key|=MapsOn;
+      if (m->film.x>0) key|=ThinFilmOn;
+      if (m->maps.z) key|=MapsOn|FullMapsOn;
       continue;
     }
-    if ((m->finish.w==BS_DRAW_SPOT || m->finish.w==BS_DRAW_POINT_LIGHT) && m->lamp.y) key|=MapsOn;
+    if ((m->finish.w==BS_DRAW_SPOT || m->finish.w==BS_DRAW_POINT_LIGHT) && m->lamp.y) key|=MapsOn|FullMapsOn;
     if (m->finish.w>0) continue;
     if (m->finish.y || m->detail.w || m->x.w || m->z.w || (!m->finish.w && m->lamp.x)) key|=DetailOn;
-    if (!m->finish.w && m->finish.x) key|=GlossOn|CoatOn;
+    if (!m->finish.w && m->finish.x) {
+      key|=GlossOn|CoatOn;
+      if (m->coat.x!=1.f || m->coat.y!=1.f || m->coat.z!=1.f) key|=CoatTintOn;
+    }
     if (m->close_z.w>0 || peak(m->media.xyz)>0) key|=SkinOn;
     if (!m->finish.w && m->cone.w==6) key|=FiberOn;
     if (!m->finish.w && m->fuzz.w>0) key|=FuzzOn;
     if (!m->finish.w && m->aux_maps.z>0 && m->aux_maps.w>0) key|=PomOn;
     if (!m->finish.w && (m->film.w!=1 || m->emit.w || m->base.w>0 || m->pbr.z!=0)) key|=GlossOn;
-    if (m->medium.w>1) key|=GlassOn;
-    if (m->maps.x || m->maps.y || m->maps.z || m->pbr.x || m->pbr.y || m->pbr.z ||
+    if (m->optic.x!=0.f) key|=AnisoOn;
+    if (!m->finish.w && m->surface.y>0.f) key|=DiffuseRoughOn;
+    if (!m->finish.w && m->lamp.z>0.f) key|=BackTransOn;
+    if (m->film.x>0) key|=ThinFilmOn;
+    if (m->medium.w>1) {
+      key|=GlassOn;
+      if (!(m->finish.w==0 && m->media.w>0)) key|=SolidGlassOn;
+    }
+    if (m->maps.x) key|=MapsOn;
+    if (m->maps.y || m->maps.z || m->pbr.x || m->pbr.y || m->pbr.z ||
         m->y.w || m->scatter.w ||
         (m->finish.w==BS_DRAW_INSTANCE && (m->aux_maps.x || m->aux_maps.y || m->aux_maps.z)) ||
-        (m->finish.w==BS_DRAW_REGOLITH && m->lamp.y)) key|=MapsOn;
+        (m->finish.w==BS_DRAW_REGOLITH && m->lamp.y)) key|=MapsOn|FullMapsOn;
   }
   if (e->control&Generic) key|=Paged-1;
   if (e->media) key|=MediaOn;
@@ -159,7 +185,7 @@ static unsigned capability(const Exposure *e) {
 }
 // A bounded LRU of entry points. A generic spatial PSO may include grid
 // and DI code but must never issue or compile these passes on an empty grid.
-static Kernels *compile(Compute *g,SharedCache *sc,unsigned key,bool seed,bool bake) {
+static Kernels *compile(Compute *g,SharedCache *sc,uint64_t key,bool seed,bool bake) {
   Kernels *p=sc->cache;
   for (unsigned i=0;i<Cache;i++) {
     Kernels *k=sc->cache+i;
@@ -174,18 +200,19 @@ static Kernels *compile(Compute *g,SharedCache *sc,unsigned key,bool seed,bool b
   }
   p->used=++sc->stamp;
   if (!p->path || (seed && !p->seed) || (bake && !p->bake)) {
-    static const char *const flags[]={"Maps","Gloss","Glass","Detail","Coat","Air","DI","Grid","Pane","Star","Paint","Local",
-        "Skin","Fiber","Fuzz","Pom"};
+    static const char *const flags[]={"Maps","Gloss","Glass","Detail","Coat","Air","DI","Grid","Pane","Star","Paint","Fog",
+        "Skin","Fiber","Fuzz","Pom","TransShadow","SolidGlass","FullMaps","Motion","Srt","ThinFilm",
+        "Env","Aniso","DiffuseRough","CoatTint","BackTrans","Mist","Contact"};
     const char *thermal=key&FireOn ? hearth : "const hasFire=false;fn sampleVolume(p:vec3f)->vec4f {return vec4f(0); }\n";
     const char *media_hdr=key&MediaOn ? "const hasMedia=true;\n" : "const hasMedia=false;\n";
     const char *header=key&Paged ? pages : tables;
     size_t tlen=strlen(thermal),mlen=strlen(media_hdr),hlen=strlen(header);
-    char *source=malloc(512+tlen+mlen+hlen+sizeof kernels);
+    char *source=malloc(1024+tlen+mlen+hlen+sizeof kernels);
     if (!source) return NULL;
     int n=0;
     for (unsigned i=0;i<sizeof flags/sizeof flags[0];i++) {
-      int written=snprintf(source+n,512-n,"const has%s=%s;\n",flags[i],key&(1u<<i) ? "true" : "false");
-      if (written<0 || n+written>=512) { free(source); return NULL; }
+      int written=snprintf(source+n,1024-n,"const has%s=%s;\n",flags[i],(key&(1u<<i)) ? "true" : "false");
+      if (written<0 || n+written>=1024) { free(source); return NULL; }
       n+=written;
     }
     size_t pos=(size_t)n;
@@ -266,7 +293,7 @@ static bool run(Compute *g,WGPUCommandEncoder enc) {
   if (enc) wgpuCommandEncoderRelease(enc);
   return ok;
 }
-static const char *trace(Compute *g,TraceBuffers *b,unsigned key,Exposure *e,const Layout *layout,
+static const char *trace(Compute *g,TraceBuffers *b,uint64_t key,Exposure *e,const Layout *layout,
                          unsigned strip,unsigned fixed) {
   const float *c=e->world->c;
   unsigned passes=(unsigned)c[BS_CAM_PROBE_ITERS];
@@ -452,10 +479,10 @@ static const char *trace(Compute *g,TraceBuffers *b,unsigned key,Exposure *e,con
     const Volume *v=&b->volume;
     size_t volume=8ull*v->width*v->height*v->depth;
     fprintf(stderr,"trace: wgpu %ux%u, %u spp, %u strips, %u submits (rows %u..%u, spp %u..%u, peak %.1f ms), "
-            "variant=%u, DI=%u grids=%u, buffers=%zu B, pages=%zu B, volume=%zu B, "
+            "variant=%#llx, DI=%u grids=%u, buffers=%zu B, pages=%zu B, volume=%zu B, "
             "geometry write=%zu B, atlas write=%zu B\n",
             e->width,e->height,count,strips,submits,seen_min_rows,seen_max_rows,seen_min_spp,seen_max_spp,peak_ms,
-            key,packet.di_fields,passes,allocated+(layout->paged ? 0 : table),layout->paged ? table : 0,volume,
+            (unsigned long long)key,packet.di_fields,passes,allocated+(layout->paged ? 0 : table),layout->paged ? table : 0,volume,
             b->vertices.written+b->nodes.written+b->indices.written,b->atlas.written);
   }
   free(out);
@@ -504,7 +531,7 @@ const char *pt_gpu(Scene *s,Exposure *e,bool *active) {
     }
     if (!g->device) return g->error;
   }
-  unsigned key=capability(e);
+  uint64_t key=capability(e);
   if (!s->device) s->device=calloc(1,sizeof(TraceBuffers));
   if (!s->device) return "cannot allocate wgpu path state";
   if (s->device->epoch!=g->epoch) pt_drop(s->device);

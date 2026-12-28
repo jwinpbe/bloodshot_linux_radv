@@ -1,7 +1,9 @@
-// Rope traversal of the same swept SAH as the reference. Depth-first
-// successors allow divergent rays to descend without private stacks.
-// Bits 2..7 are scrim sets. Keep the nearest-hit flag out of their way.
+// Nearest-first traversal of the same swept SAH as the reference, on a stack
+// in workgroup memory. Every entry point sets wgLane before its first ray.
+// Bits 2..7 are scrim sets. Bit 8 selects nearest-hit shadow; bit 24 marks
+// transparent shadow casters; bits 16..23 carry the 8-bit shadow_group tag.
 const nearestShadow=2u|256u;
+const transShadowBit=1u<<24u;
 fn reflectionMask(link:f32)->u32 {return 4u|(4u<<u32(link));}
 struct Hit { t:f32, uv:vec2f, id:u32, index:u32, }
 struct Pose { axis:mat3x3f, dual:mat3x3f, origin:vec3f, }
@@ -47,11 +49,11 @@ fn srtEval(q0:vec4f,q1:vec4f,s0:vec3f,s1:vec3f,t:f32)->mat3x3f {
 }
 fn pose(id:u32,t:f32)->Pose {
     let m=objects[id];
-    if(m.closeOffset.w==0.) {
+    if(!hasMotion || m.closeOffset.w==0.) {
         return Pose(mat3x3f(m.x.xyz,m.y.xyz,m.z.xyz),mat3x3f(m.nx.xyz,m.ny.xyz,m.nz.xyz),m.offset.xyz);
     }
     var a:vec3f; var b:vec3f; var c:vec3f;
-    if(m.closeOffset.w==3.) {
+    if(hasSrt && m.closeOffset.w==3.) {
         var s0:vec3f; var s1:vec3f;
         let q0=srtQuat(m.x.xyz,m.y.xyz,m.z.xyz,&s0);
         var q1=srtQuat(m.closeX.xyz,m.closeY.xyz,m.closeZ.xyz,&s1);
@@ -78,69 +80,277 @@ fn overlaps(b:Node,o:vec3f,inv:vec3f,end:f32)->bool {
     let p=(b.low-o)*inv;let q=(b.high-o)*inv;
     return max(0.,peak(min(p,q)))<=min(end,-peak(-max(p,q)));
 }
+fn slabEntry(b:Node,o:vec3f,inv:vec3f,end:f32)->f32 {
+    let p=(b.low-o)*inv;let q=(b.high-o)*inv;
+    let t0=max(0.,peak(min(p,q)));
+    let t1=min(end,-peak(-max(p,q)));
+    return select(far,t0,t0<=t1);
+}
 fn closeOffset(span:u32)->u32 {
+    if(!hasMotion) {return 0u;}
     return select(0u,span&BS_SPAN_COUNT_MASK,(span&BS_SPAN_MOVING)!=0u);
 }
 fn position(id:u32,delta:u32,t:f32)->vec3f {
     let a=vertexAt(id).a.xyz;
-    if(delta==0u) {return a;}
+    if(!hasMotion || delta==0u) {return a;}
     return a+(vertexAt(id+delta).a.xyz-a)*t;
 }
 fn normal(id:u32,delta:u32,t:f32)->vec3f {
     let a=vec3f(vertexAt(id).a.w,vertexAt(id).b.xy);
-    if(delta==0u) {return a;}
+    if(!hasMotion || delta==0u) {return a;}
     return a+(vec3f(vertexAt(id+delta).a.w,vertexAt(id+delta).b.xy)-a)*t;
 }
 fn traverse(r:Ray,t:f32,mask:u32,start:f32,end:f32)->Hit {
     var h=Hit(end,vec2f(0),none,none);
     let inv=inverseDirection(r.d);
+    let onlyTrans=(mask&transShadowBit)!=0u;
+    let skipGrp=(mask>>16u)&255u;
+    let rayMask=mask&255u;
+    let anyHit=mask==2u;
+    // A flag, not a nested return: llvmpipe drops the value of one from these loops.
+    var stop=false;
+    var sp=0u;
     var i=cam.top;
-    while (i!=none) {
-        let a=nodeAt(i);
-        if(!overlaps(a,r.o,inv,h.t)) {i=a.escape; continue;}
-        if(a.list==none) {i++;continue;}
-        i=a.escape;
-        let n=indexAt(a.list);
-        for(var j=1u;j<=n;j++) {
-            let id=indexAt(a.list+j);
-            if((objects[id].mask&mask)==0u) {continue;}
-            let delta=closeOffset(objects[id].span);
-            let m=pose(id,t);
-            let o=(r.o-m.origin)*m.dual;
-            let d=r.d*m.dual;
-            let invD=inverseDirection(d);
-            var k=objects[id].mesh;
-            while(k!=none) {
-                let b=nodeAt(k);
-                if(!overlaps(b,o,invD,h.t)) {k=b.escape;continue;}
-                if(b.list==none) {k++;continue;}
-                k=b.escape;
-                let count=indexAt(b.list);
-                for(var u=0u;u<count;u++) {
-                    let ix=b.list+4u*u+1u;
-                    let p=position(indexAt(ix),delta,t);
-                    let ab=position(indexAt(ix+1u),delta,t)-p;
-                    let ac=position(indexAt(ix+2u),delta,t)-p;
-                    let z=cross(d,ac);
-                    let det=dot(ab,z);
-                    if(abs(det)<1.e-28) {continue;}
-                    let s=o-p;
-                    let invDet=1./det;
-                    let x=dot(s,z)*invDet;
-                    if(x<0. || x>1.) {continue;}
-                    let q=cross(s,ab);
-                    let y=dot(d,q)*invDet;
-                    if(y<0. || x+y>1.) {continue;}
-                    let dist=dot(ac,q)*invDet;
-                    if(!(dist>start && dist<=h.t)) {continue;}
-                    if(dist==h.t && (id>h.id || (id==h.id && indexAt(ix+3u)>=indexAt(h.index+3u)))) {continue;}
-                    h=Hit(dist,vec2f(x,y),id,ix);
-                    if(mask==2u) {return h;}
+    var a=nodeAt(i);
+    if(!overlaps(a,r.o,inv,h.t)) {return h;}
+    loop {
+        if(a.list==none) {
+            let l=i+1u;
+            let rr=a.next;
+            let nl=nodeAt(l);
+            let nr=nodeAt(rr);
+            let tl=slabEntry(nl,r.o,inv,h.t);
+            let tr=slabEntry(nr,r.o,inv,h.t);
+            if(tl<far && tr<far) {
+                if(tl<=tr) {
+                    bvhStack[(sp<<6u)|wgLane]=rr; sp++;
+                    i=l; a=nl;
+                } else {
+                    bvhStack[(sp<<6u)|wgLane]=l; sp++;
+                    i=rr; a=nr;
+                }
+                continue;
+            } else if(tl<far) {
+                i=l; a=nl;
+                continue;
+            } else if(tr<far) {
+                i=rr; a=nr;
+                continue;
+            }
+        } else {
+            let n=indexAt(a.list);
+            for(var j=1u;j<=n && !stop;j++) {
+                let id=indexAt(a.list+j);
+                let om=objects[id].mask;
+                if((om&rayMask)==0u) {continue;}
+                if(onlyTrans && (om&transShadowBit)==0u) {continue;}
+                if(skipGrp!=0u && ((om>>16u)&255u)==skipGrp) {continue;}
+                let delta=closeOffset(objects[id].span);
+                var o:vec3f;
+                var d:vec3f;
+                if(!hasMotion) {
+                    let dual=mat3x3f(objects[id].nx.xyz,objects[id].ny.xyz,objects[id].nz.xyz);
+                    o=(r.o-objects[id].trOrigin.xyz)*dual;
+                    d=r.d*dual;
+                } else {
+                    let m=pose(id,t);
+                    o=(r.o-m.origin)*m.dual;
+                    d=r.d*m.dual;
+                }
+                let invD=inverseDirection(d);
+                var k=objects[id].mesh;
+                var b=nodeAt(k);
+                if(overlaps(b,o,invD,h.t)) {
+                    let blasBase=sp;
+                    loop {
+                        if(b.list==none) {
+                            let bl=k+1u;
+                            let br=b.next;
+                            let nbl=nodeAt(bl);
+                            let nbr=nodeAt(br);
+                            let btl=slabEntry(nbl,o,invD,h.t);
+                            let btr=slabEntry(nbr,o,invD,h.t);
+                            if(btl<far && btr<far) {
+                                if(btl<=btr) {
+                                    bvhStack[(sp<<6u)|wgLane]=br; sp++;
+                                    k=bl; b=nbl;
+                                } else {
+                                    bvhStack[(sp<<6u)|wgLane]=bl; sp++;
+                                    k=br; b=nbr;
+                                }
+                                continue;
+                            } else if(btl<far) {
+                                k=bl; b=nbl;
+                                continue;
+                            } else if(btr<far) {
+                                k=br; b=nbr;
+                                continue;
+                            }
+                        } else {
+                            let count=indexAt(b.list);
+                            for(var u=0u;u<count && !stop;u++) {
+                                let ix=b.list+4u*u+1u;
+                                let p=position(indexAt(ix),delta,t);
+                                let ab=position(indexAt(ix+1u),delta,t)-p;
+                                let ac=position(indexAt(ix+2u),delta,t)-p;
+                                let z=cross(d,ac);
+                                let det=dot(ab,z);
+                                if(abs(det)<1.e-28) {continue;}
+                                let s=o-p;
+                                let invDet=1./det;
+                                let x=dot(s,z)*invDet;
+                                if(x<0. || x>1.) {continue;}
+                                let q=cross(s,ab);
+                                let y=dot(d,q)*invDet;
+                                if(y<0. || x+y>1.) {continue;}
+                                let dist=dot(ac,q)*invDet;
+                                if(!(dist>start && dist<=h.t)) {continue;}
+                                if(dist==h.t && (id>h.id || (id==h.id && indexAt(ix+3u)>=indexAt(h.index+3u)))) {continue;}
+                                h=Hit(dist,vec2f(x,y),id,ix);
+                                if(anyHit) {stop=true; break;}
+                            }
+                        }
+                        if(stop) {break;}
+                        var bpop=false;
+                        while(sp>blasBase) {
+                            sp--;
+                            k=bvhStack[(sp<<6u)|wgLane];
+                            b=nodeAt(k);
+                            if(overlaps(b,o,invD,h.t)) {bpop=true; break;}
+                        }
+                        if(!bpop) {break;}
+                    }
                 }
             }
         }
+        if(stop) {break;}
+        var tpop=false;
+        while(sp>0u) {
+            sp--;
+            i=bvhStack[(sp<<6u)|wgLane];
+            a=nodeAt(i);
+            if(overlaps(a,r.o,inv,h.t)) {tpop=true; break;}
+        }
+        if(!tpop) {break;}
     }
     return h;
+}
+// True any-hit. Tests opaque casters outside group skip, or with own set, every caster inside it.
+fn occluded(r:Ray,t:f32,start:f32,end:f32,skip:u32,own:bool)->bool {
+    // A flag, not a nested return: llvmpipe drops the value of one from these loops.
+    var found=false;
+    let inv=inverseDirection(r.d);
+    var sp=0u;
+    var i=cam.top;
+    var a=nodeAt(i);
+    if(!overlaps(a,r.o,inv,end)) {return false;}
+    loop {
+        if(a.list==none) {
+            let l=i+1u;
+            let rr=a.next;
+            let nl=nodeAt(l);
+            let nr=nodeAt(rr);
+            let tl=slabEntry(nl,r.o,inv,end);
+            let tr=slabEntry(nr,r.o,inv,end);
+            if(tl<far && tr<far) {
+                if(tl<=tr) {
+                    bvhStack[(sp<<6u)|wgLane]=rr; sp++;
+                    i=l; a=nl;
+                } else {
+                    bvhStack[(sp<<6u)|wgLane]=l; sp++;
+                    i=rr; a=nr;
+                }
+                continue;
+            } else if(tl<far) {
+                i=l; a=nl;
+                continue;
+            } else if(tr<far) {
+                i=rr; a=nr;
+                continue;
+            }
+        } else {
+            let n=indexAt(a.list);
+            for(var j=1u;j<=n && !found;j++) {
+                let id=indexAt(a.list+j);
+                let om=objects[id].mask;
+                if((om&2u)==0u || (!own && (om&transShadowBit)!=0u)) {continue;}
+                if((skip!=0u && ((om>>16u)&255u)==skip)!=own) {continue;}
+                let delta=closeOffset(objects[id].span);
+                var o:vec3f;
+                var d:vec3f;
+                if(!hasMotion) {
+                    let dual=mat3x3f(objects[id].nx.xyz,objects[id].ny.xyz,objects[id].nz.xyz);
+                    o=(r.o-objects[id].trOrigin.xyz)*dual;
+                    d=r.d*dual;
+                } else {
+                    let m=pose(id,t);
+                    o=(r.o-m.origin)*m.dual;
+                    d=r.d*m.dual;
+                }
+                let invD=inverseDirection(d);
+                var k=objects[id].mesh;
+                var b=nodeAt(k);
+                if(overlaps(b,o,invD,end)) {
+                    let blasBase=sp;
+                    loop {
+                        if(b.list==none) {
+                            let bl=k+1u;
+                            let br=b.next;
+                            let nbl=nodeAt(bl);
+                            let nbr=nodeAt(br);
+                            let btl=slabEntry(nbl,o,invD,end);
+                            let btr=slabEntry(nbr,o,invD,end);
+                            if(btl<far && btr<far) {
+                                if(btl<=btr) {
+                                    bvhStack[(sp<<6u)|wgLane]=br; sp++;
+                                    k=bl; b=nbl;
+                                } else {
+                                    bvhStack[(sp<<6u)|wgLane]=bl; sp++;
+                                    k=br; b=nbr;
+                                }
+                                continue;
+                            } else if(btl<far) {
+                                k=bl; b=nbl;
+                                continue;
+                            } else if(btr<far) {
+                                k=br; b=nbr;
+                                continue;
+                            }
+                        } else {
+                            let count=indexAt(b.list);
+                            for(var u=0u;u<count && !found;u++) {
+                                let ix=b.list+4u*u+1u;
+                                let p=position(indexAt(ix),delta,t);
+                                let ab=position(indexAt(ix+1u),delta,t)-p;
+                                let ac=position(indexAt(ix+2u),delta,t)-p;
+                                let z=cross(d,ac);
+                                let det=dot(ab,z);
+                                if(abs(det)<1.e-28) {continue;}
+                                let s=o-p;
+                                let invDet=1./det;
+                                let x=dot(s,z)*invDet;
+                                if(x<0. || x>1.) {continue;}
+                                let q=cross(s,ab);
+                                let y=dot(d,q)*invDet;
+                                if(y<0. || x+y>1.) {continue;}
+                                let dist=dot(ac,q)*invDet;
+                                if(dist>start && dist<=end) {found=true; break;}
+                            }
+                        }
+                        if(found || sp==blasBase) {break;}
+                        sp--;
+                        k=bvhStack[(sp<<6u)|wgLane];
+                        b=nodeAt(k);
+                    }
+                }
+            }
+        }
+        if(found || sp==0u) {break;}
+        sp--;
+        i=bvhStack[(sp<<6u)|wgLane];
+        a=nodeAt(i);
+    }
+    return found;
 }
 fn intersect(r:Ray,t:f32,mask:u32,end:f32)->Hit {
     return traverse(r,t,mask,0.,end);

@@ -342,7 +342,7 @@ static const char *sp_parse(const float *spheres, uint64_t ns,
   }
   free(tmp_mats); free(tmp_clouds); free(tmp_xforms); free(tmp_src_first);
 
-  const bool built = pt_build(&t->tree, boxes, total_packed);
+  const bool built = pt_build(&t->tree, boxes, total_packed, TreeDepth);
   free(boxes);
   if (!built) {
     sp_free(t);

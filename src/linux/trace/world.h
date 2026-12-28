@@ -7,10 +7,12 @@
 #include "../../gpu/pathtrace_draw_abi.h"
 #include "../../gpu/pathtrace_mat_ext_abi.h"
 
-enum { TreeDepth=44, CameraWords=BS_CAM_WORDS, DrawWords=BS_DRAW_WORDS, PriorLimit=BS_CAM_MAX_HISTORY, MotionBit=BS_SPAN_MOVING,
+enum { TreeDepth=40, MeshDepth=28, CameraWords=BS_CAM_WORDS, DrawWords=BS_DRAW_WORDS, PriorLimit=BS_CAM_MAX_HISTORY, MotionBit=BS_SPAN_MOVING,
        PaintBit=BS_SPAN_PAINT, GroomBit=BS_SPAN_GROOM, CountMask=BS_SPAN_COUNT_MASK,
        Primary=1, Shadow=2, Indirect=4, NearestShadow=Shadow|256, SkipNullMedium=512,
        Generic=2, White=4, Wide=8 };
+// TreeDepth is also the traversal stack of a wgpu lane (bvhStack in film.wgsl.inc), which an
+// instance tree shares with any mesh tree under it.
 typedef union {
   float values[DrawWords];
   struct {
@@ -51,7 +53,7 @@ typedef struct Packed Packed;
 typedef struct {
   Node *nodes;
   uint32_t *order;
-  uint32_t used;
+  uint32_t used,depth; // depth counts the levels below the root
   Packed *packed;
   size_t cost;
 } Tree;
@@ -176,7 +178,7 @@ bool pt_groom_valid(const float *box,unsigned records,unsigned count);
 const char *pt_grow_guides(Bank *bank,const float *packet,unsigned words);
 void pt_packs(World *world);
 void pt_free_tree(Tree *tree);
-bool pt_build(Tree *tree,const Box *boxes,uint32_t count);
+bool pt_build(Tree *tree,const Box *boxes,uint32_t count,unsigned deepest);
 bool pt_mesh(Mesh *mesh,const float *v,const uint32_t *indices);
 void pt_set_coverage_key(uint32_t key);
 Hit pt_hit(const World *w, Ray r,float time,uint32_t mask,float start,float end);

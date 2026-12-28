@@ -398,7 +398,15 @@ const char *pt_world(World *w,Scene *s,const float *c) {
       boxes[j]=box_transform(node_box(o->canopy->tree.nodes[0]),o->open);
     }
   }
-  if (!pt_build(&w->tree,boxes,count)) goto oom;
+  // Instances get the stack that these meshes leave free. Stopping a crowd short piles many
+  // poses into each leaf, and every ray that reaches it tries them all.
+  unsigned meshes=0;
+  for (unsigned j=0;j<count;j++) {
+    const Object *o=w->objects+j;
+    unsigned depth=(o->canopy ? o->canopy : s->bank.meshes+o->mesh)->tree.depth;
+    if (depth>meshes) meshes=depth;
+  }
+  if (!pt_build(&w->tree,boxes,count,TreeDepth-meshes)) goto oom;
   free(boxes);
   if (total>0 && !w->stellar && w->light_count>1) {
     unsigned sun=w->light_count,n_sun=0;

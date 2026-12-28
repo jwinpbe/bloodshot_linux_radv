@@ -1,4 +1,4 @@
-// Depth-first nodes with escape links: a miss skips the entire subtree.
+// Depth-first nodes: a left child follows its parent, which stores the index of the right one.
 // A leaf references a count plus either IDs or triples of absolute vertex
 // indices and the local triangle ID (the stable equal-t tie breaker).
 #include "packet.h"
@@ -9,7 +9,6 @@ typedef struct {
   Node *nodes;
   uint32_t *words;
   size_t base,offset,nn,nw;
-  V eye;
 } Stream;
 static void emit(Stream *s,const Tree *tree,unsigned i,const Bank *bank,const Span *span) {
   Node n=tree->nodes[i],*dst=s->nodes+s->nn++;
@@ -26,28 +25,13 @@ static void emit(Stream *s,const Tree *tree,unsigned i,const Bank *bank,const Sp
       }
       s->words[s->nw++]=id;
     }
+    dst->count=UINT32_MAX;
   } else {
     dst->start=UINT32_MAX;
-    // Bias the stackless order towards the primary rays. Camera-
-    // independent BLASes stay resident. Change neither the candidate
-    // sets nor the equal-distance tie keys in either hierarchy.
-    unsigned r=0;
-    if (!span) {
-      Box a=node_box(tree->nodes[n.start]),b=node_box(tree->nodes[n.start+1]);
-      V da=vmax(rgb(0),vmax(a.min-s->eye,s->eye-a.max));
-      V db=vmax(rgb(0),vmax(b.min-s->eye,s->eye-b.max));
-      r=dot(db,db)<dot(da,da);
-    }
-    emit(s,tree,n.start+r,bank,span);
-    emit(s,tree,n.start+1-r,bank,span);
+    emit(s,tree,n.start,bank,span);
+    dst->count=(uint32_t)(s->base+s->nn);
+    emit(s,tree,n.start+1,bank,span);
   }
-  dst->count=s->base+s->nn;
-}
-static void append(Stream *s,const Tree *tree,const Bank *bank,const Span *span) {
-  size_t first=s->nn;
-  emit(s,tree,0,bank,span);
-  for (size_t j=first;j<s->nn;j++)
-    if (s->nodes[j].count==s->base+s->nn) s->nodes[j].count=UINT32_MAX;
 }
 // Each binary SAH has (nodes + 1) / 2 leaves, each with one length word.
 static void size_mesh(Layout *p,const Mesh *m) {
@@ -150,7 +134,7 @@ static const char *hierarchy(Compute *g,TraceBuffers *b,const World *w,const Lay
   bool replace=b->bank_version<bank->prefix || p->paged!=(b->nodes.view!=NULL) ||
                nodes>b->nodes.capacity || words>b->indices.capacity || vertices>b->vertices.capacity;
   size_t first=replace ? 0 : b->bank_version==bank->version ? meshes : meshes-1;
-  Stream s={.eye=load3(w->c)};
+  Stream s={0};
   if (replace) {
     b->bank_version=0;
     uint32_t *roots=realloc(b->roots,meshes*4);
@@ -189,7 +173,7 @@ static const char *hierarchy(Compute *g,TraceBuffers *b,const World *w,const Lay
         b->pose_word=s.offset+s.nw;
       }
       b->roots[j]=s.base+s.nn;
-      if (mesh->tree.used) append(&s,&mesh->tree,bank,&mesh->span);
+      if (mesh->tree.used) emit(&s,&mesh->tree,0,bank,&mesh->span);
     }
     b->node_count=s.base+s.nn;
     s.nw=aligned(s.nw);
@@ -206,12 +190,12 @@ static const char *hierarchy(Compute *g,TraceBuffers *b,const World *w,const Lay
     Span span=mesh->span;
     size_t count=2ull*(span.count&CountMask);
     span.start=next;
-    append(&s,&mesh->tree,bank,&span);
+    emit(&s,&mesh->tree,0,bank,&span);
     pt_write(g,&b->vertices,next*32,mesh->posed,count*32);
     next+=count;
   }
   batch->top=s.base+s.nn;
-  append(&s,&w->tree,bank,NULL);
+  emit(&s,&w->tree,0,bank,NULL);
   pt_write(g,&b->nodes,s.base*sizeof(Node),s.nodes,s.nn*sizeof(Node));
   free(s.nodes);
   pt_write(g,&b->indices,s.offset*4,s.words,aligned(s.nw)*4);
@@ -321,6 +305,9 @@ const char *pt_pack(Compute *gpu,TraceBuffers *b,const World *w,const Layout *pl
   if (!packet) return "cannot stage Scene3D draw packets";
   err=hierarchy(gpu,b,w,plan,packet,batch);
   if (err) { free(packet); return err; }
+  const float *c=w->c;
+  bool clear_shadow=w->glass && c[BS_CAM_DENOISE_PASSES]>0 && c[BS_CAM_HISTORY_COUNT]==0 &&
+                    c[BS_CAM_FIREFLY_LIMIT]>0 && c[BS_CAM_PHOTONS]==0 && c[BS_CAM_BOUNCES]>=4;
   for (unsigned j=0;j<w->count;j++) {
     const Object *o=w->objects+j;
     DrawPacket *p=packet+j;
@@ -328,7 +315,18 @@ const char *pt_pack(Compute *gpu,TraceBuffers *b,const World *w,const Layout *pl
     p->nx.xyz=o->dual.x; p->nx.w=o->area;
     p->ny.xyz=o->dual.y; p->ny.w=o->pmf;
     p->nz.xyz=o->dual.z; p->nz.w=o->cdf;
-    p->mask=o->mask;
+    p->tr_origin=o->m.origin;
+    uint32_t mask=o->mask;
+    if (o->m.finish.w==BS_DRAW_INSTANCE) {
+      uint32_t sgrp=((uint32_t)o->m.origin.w>>1u)&255u;
+      mask|=sgrp<<16u;
+    }
+    bool trans_shadow=o->m.finish.w==BS_DRAW_PANE || o->m.finish.w==BS_DRAW_OPTICAL_SHELL ||
+                      (o->m.finish.w==BS_DRAW_INSTANCE && ((uint32_t)o->m.origin.w&BS_DRAW_TRANSPARENT_SHADOWS_BIT) &&
+                       o->m.medium.w>1.f && o->m.lamp.w>0.f) ||
+                      (clear_shadow && o->m.medium.w>1.f && o->m.optic.z==0.f);
+    if (trans_shadow) mask|=1u<<24u;
+    p->mask=mask;
     uint32_t count=o->canopy ? o->canopy->span.count : w->bank->meshes[o->mesh].span.count;
     p->span=count;
     p->light=j<w->light_count || j>=w->count-w->mists ? w->lights[j] : 0;

@@ -2,6 +2,7 @@
 // vec3/u32 pairs); both implementations use the same bounds and tie order.
 #include "packet4.h"
 #include "sampling.h"
+#include "../rows.h"
 
 static _Thread_local uint32_t cov_key;
 void pt_set_coverage_key(uint32_t key) { cov_key=key; }
@@ -26,7 +27,7 @@ static inline bool alpha_covered(const World *w,const Object *o,const float *v,c
   return alpha>uniform(rkey^hash32(id+0x1cc3u)^hash32(tri+0x2351u));
 }
 
-enum { Bins=12 };
+enum { Bins=12, TopDepth=4, Subtrees=1<<TopDepth, SerialRun=2048 };
 typedef struct {
   Box bounds;
   unsigned n;
@@ -43,7 +44,8 @@ static inline unsigned bin(Box b,unsigned k,float scale,float base) {
   if (!isfinite(x)) return x>0 ? Bins-1 : 0;
   return (unsigned)bound(x,0,Bins-1);
 }
-static void split(Tree *t,const Box *boxes,unsigned node,unsigned first,unsigned n,unsigned depth) {
+// Bound one node and split its run in two. Returns the size of the left half, or 0 for a leaf.
+static unsigned split(Tree *t,const Box *boxes,unsigned node,unsigned first,unsigned n,unsigned depth,unsigned deepest) {
   uint32_t *ids=t->order+first;
   Box box=empty_box(), c=empty_box();
   for (unsigned j=0;j<n;j++) {
@@ -56,7 +58,8 @@ static void split(Tree *t,const Box *boxes,unsigned node,unsigned first,unsigned
   V pad=vmax(rgb(1.e-7f),vmax(vabs(box.min),vabs(box.max))*0x1p-20f);
   V a=box.min-pad,b=box.max+pad;
   *out=(Node){{a.x,a.y,a.z},first,{b.x,b.y,b.z},n};
-  if (n<=4 || depth==TreeDepth) return;
+  if (depth>t->depth) t->depth=depth;
+  if (n<=4 || depth==deepest) return 0;
   unsigned axis=0,cut=0;
   float best=FLT_MAX,scale=0;
   for (unsigned k=0;k<3;k++) {
@@ -91,7 +94,7 @@ static void split(Tree *t,const Box *boxes,unsigned node,unsigned first,unsigned
       }
     }
   }
-  if (n<=12 && best>=area(box)*(n-1)) return;
+  if (n<=12 && best>=area(box)*(n-1)) return 0;
   unsigned mid=0;
   if (cut) for (unsigned j=0;j<n;j++) {
     if (bin(boxes[ids[j]],axis,scale,c.min[axis])<cut) {
@@ -104,8 +107,40 @@ static void split(Tree *t,const Box *boxes,unsigned node,unsigned first,unsigned
   out->count=0;
   out->start=t->used;
   t->used+=2;
-  split(t,boxes,out->start,first,mid,depth+1);
-  split(t,boxes,out->start+1,first+mid,n-mid,depth+1);
+  return mid;
+}
+static void grow(Tree *t,const Box *boxes,unsigned node,unsigned first,unsigned n,unsigned depth,unsigned deepest) {
+  unsigned mid=split(t,boxes,node,first,n,depth,deepest);
+  if (!mid) return;
+  unsigned left=t->nodes[node].start;
+  grow(t,boxes,left,first,mid,depth+1,deepest);
+  grow(t,boxes,left+1,first+mid,n-mid,depth+1,deepest);
+}
+typedef struct {
+  Tree tree; // borrows its run of the shared order
+  unsigned node,first,n,depth;
+} Subtree;
+typedef struct {
+  const Box *boxes;
+  unsigned deepest,count;
+  Subtree subs[Subtrees];
+} Top;
+static void grow_top(Tree *t,Top *top,unsigned node,unsigned first,unsigned n,unsigned depth) {
+  if (depth==TopDepth || n<SerialRun) {
+    top->subs[top->count++]=(Subtree){{.order=t->order,.used=1},node,first,n,depth};
+    return;
+  }
+  unsigned mid=split(t,top->boxes,node,first,n,depth,top->deepest);
+  if (!mid) return;
+  unsigned left=t->nodes[node].start;
+  grow_top(t,top,left,first,mid,depth+1);
+  grow_top(t,top,left+1,first+mid,n-mid,depth+1);
+}
+static void grow_subtree(void *context,unsigned j) {
+  Top *top=context;
+  Subtree *s=top->subs+j;
+  s->tree.nodes=malloc((2ull*s->n-1)*sizeof(Node));
+  if (s->tree.nodes) grow(&s->tree,top->boxes,0,s->first,s->n,s->depth,top->deepest);
 }
 
 void pt_free_tree(Tree *t) {
@@ -114,15 +149,36 @@ void pt_free_tree(Tree *t) {
   free(t->order);
   *t=(Tree){0};
 }
-bool pt_build(Tree *t,const Box *boxes,uint32_t n) {
+bool pt_build(Tree *t,const Box *boxes,uint32_t n,unsigned deepest) {
   if (!n) { *t=(Tree){0}; return false; }
   *t=(Tree){.nodes=malloc((2ull*n-1)*sizeof(Node)),
             .order=malloc((size_t)n*4),.used=1};
   if (!t->nodes || !t->order) { pt_free_tree(t); return false; }
   for (unsigned j=0;j<n;j++)
     t->order[j]=j;
-  split(t,boxes,0,0,n,0);
-  return true;
+  if (n<4*SerialRun) { grow(t,boxes,0,0,n,0,deepest); return true; }
+  Top top={.boxes=boxes,.deepest=deepest};
+  grow_top(t,&top,0,0,n,0);
+  bs_rows(top.count,grow_subtree,&top);
+  bool ok=true;
+  // Append the subtrees in order, so the layout doesn't depend on which thread finished first.
+  for (unsigned j=0;j<top.count;j++) {
+    const Subtree *s=top.subs+j;
+    ok&=s->tree.nodes!=NULL;
+    if (ok) {
+      unsigned base=t->used-1; // node 0 of the subtree replaces its placeholder
+      for (unsigned k=0;k<s->tree.used;k++) {
+        Node node=s->tree.nodes[k];
+        if (!node.count) node.start+=base;
+        t->nodes[k ? base+k : s->node]=node;
+      }
+      t->used+=s->tree.used-1;
+      if (s->tree.depth>t->depth) t->depth=s->tree.depth;
+    }
+    free(s->tree.nodes);
+  }
+  if (!ok) pt_free_tree(t);
+  return ok;
 }
 
 bool pt_mesh(Mesh *mesh,const float *v,const uint32_t *indices) {
@@ -144,28 +200,13 @@ bool pt_mesh(Mesh *mesh,const float *v,const uint32_t *indices) {
     }
     boxes[i]=b;
   }
-  bool ok=pt_build(&mesh->tree,boxes,n);
+  bool ok=pt_build(&mesh->tree,boxes,n,MeshDepth);
   free(boxes);
   return ok;
 }
 
 // Transform a ray (not its endpoints) into each object's frame. Do not
 // normalize it there: t still measures world distance under scale/shear.
-typedef struct {
-  unsigned node;
-  float t;
-} Visit;
-static inline void descend(const Tree *tree,Slabs r,unsigned i,float t,Visit *stack,unsigned *top) {
-  float a=entry(r,tree->nodes+i,t),b=entry(r,tree->nodes+i+1,t);
-  if (a<b) {
-    float tmp=a;
-    a=b;
-    b=tmp;
-    i++;
-  }
-  if (a<=t) stack[(*top)++]=(Visit){i,a};
-  if (b<=t) stack[(*top)++]=(Visit){i+(i&1 ? 1 : -1),b};
-}
 static inline void triangles(const World *w,const Object *o,const Mesh *m,uint32_t id,
                              const Packed *packed,Ray r,float time,float start,Hit *h,bool any,
                              float abind,uint32_t rkey) {

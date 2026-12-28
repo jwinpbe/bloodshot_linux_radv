@@ -10,9 +10,10 @@ fn reflectance(id:u32,mu:f32)->vec3f {
     let finish=objects[id].finish;
     let mediumW=objects[id].medium.w;
     let nc=select(mediumW,objects[id].coat.w,(hasCoat && finish.w==0. && finish.x>0.) || mediumW<=1.);
-    let film=objects[id].film;
     let c0=max(1.e-5,saturate(mu));
     let c2=transmitted(c0,nc);
+    if(!hasThinFilm) {return vec3f(dielectric(c0,1./nc,c2));}
+    let film=objects[id].film;
     if(film.x==0.) {return vec3f(dielectric(c0,1./nc,c2));}
     let nf=film.y;let c1=transmitted(c0,nf);
     let as0=(c0-nf*c1)/(c0+nf*c1);let bs=(nf*c1-nc*c2)/(nf*c1+nc*c2);
@@ -23,6 +24,7 @@ fn reflectance(id:u32,mu:f32)->vec3f {
     return .5*(airy(as0,bs,phase,vis)+airy(ap,bp,phase,vis));
 }
 fn coatPath(id:u32,mu:f32)->vec3f {
+    if(!hasCoatTint) {return vec3f(1);}
     let coat=objects[id].coat;
     if(all(coat.xyz==vec3f(1))) {return vec3f(1);}
     return pow(coat.xyz,vec3f(.5/transmitted(mu,coat.w)));

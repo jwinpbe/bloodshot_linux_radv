@@ -70,7 +70,7 @@ fn path(lens0:Lens,p:vec2u,n:Net,time:f32,count:u32)->Sample {
         if(hasAir && inside==none) {
             weight*=attenuation(r.o,r.d,hit.t,hash32(n.seed+n.sample*53u+key));
         }
-        if((hasLocal && cam.mists!=0u) ||
+        if((hasMist && cam.mists!=0u) ||
            (hasPane && cam.panes!=0u && hit.id!=none && objects[hit.id].finish.w==-4.)) {
             let tail=panes(Segment(r,hit,mask,weight,sample.light,pdf,vec3f(0)),time,n,depth,spread,fireShare,inside==none,fogDist,fogOp);
             r=tail.r;
@@ -102,7 +102,7 @@ fn path(lens0:Lens,p:vec2u,n:Net,time:f32,count:u32)->Sample {
             if(sample.id!=paneImage) {sample.id=hit.id;}
             sample.normalZ.w=hit.t*dot(r.d,lens0.axes[2]);
         } else if(depth==1u) {sample.second=hit.t;}
-        if(hasLocal && !terminal && fogPath && inside==none && cam.fog0.x>0.) {
+        if(hasFog && !terminal && fogPath && inside==none && cam.fog0.x>0.) {
             let fog=analyticFog(r.o,r.d,hit.t,fogDist,fogOp);
             if(fog.w>0.) {
                 let add=weight*(fog.w*fog.xyz);
@@ -114,7 +114,7 @@ fn path(lens0:Lens,p:vec2u,n:Net,time:f32,count:u32)->Sample {
             fogDist+=hit.t;
         }
         let m=objects[hit.id];
-        if(hasGlass && inside!=none) {
+        if(hasSolidGlass && inside!=none) {
             let medium=objects[inside];
             var flight=hit.t;
             let sigmaA=medium.medium.xyz;let sigmaS=medium.scatter.xyz;
@@ -271,7 +271,7 @@ fn path(lens0:Lens,p:vec2u,n:Net,time:f32,count:u32)->Sample {
         }
         let bounce=reflectionMask(m.closeY.w);
         if(glass) {
-            if(m.finish.w==0. && m.media.w>0.) {
+            if(!hasSolidGlass || (m.finish.w==0. && m.media.w>0.)) {
                 let eta=1./m.medium.w;
                 let ci=saturate(abs(dot(r.d,s.axes[2])));
                 let ctRaw=sqrt(saturate(1.-eta*eta*(1.-ci*ci)));
@@ -299,6 +299,7 @@ fn path(lens0:Lens,p:vec2u,n:Net,time:f32,count:u32)->Sample {
                 pdf=0.;
                 continue;
             }
+            if(hasSolidGlass) {
             var ior=m.medium.w;
             let spectral=m.optic.z>0. && lambda==0.;
             let band=(n.sample+hash32(n.seed+31u)%3u)%3u;
@@ -369,6 +370,7 @@ fn path(lens0:Lens,p:vec2u,n:Net,time:f32,count:u32)->Sample {
             r=Ray(offset(s.point,select(s.geometric,-s.geometric,transmit)),d);
             pdf=0.;
             continue;
+            }
         }
         if(clear>0.) {residual=(residual-clear)/(1.-clear);}
         mask=bounce;
@@ -378,7 +380,7 @@ fn path(lens0:Lens,p:vec2u,n:Net,time:f32,count:u32)->Sample {
             if(hasCoat) {s.coatRough=max(s.coatRough,fgRough);}
         }
         var l=finish(hit.id,s,-r.d);
-        if(hasLocal && depth==0u && cam.contactRange>0. && m.cone.w!=6. && peak(l.kd)>0.) {
+        if(hasContact && depth==0u && cam.contactRange>0. && m.cone.w!=6. && peak(l.kd)>0.) {
             let probe=Net(n.seed+0x7ebf5b1du,n.sample);
             let radial=draw(probe,1u);
             let dir=basis(s.geometric)*vec3f(disk(draw(probe,0u),radial),sqrt(1.-radial));
@@ -522,6 +524,7 @@ fn budget(p:vec2u)->u32 {
 }
 @compute @workgroup_size(8,8)
 fn trace(@builtin(workgroup_id) block:vec3u,@builtin(local_invocation_index) lane:u32) {
+    wgLane=lane;
     // Keep groups of eight lanes within 4 x 2 regions, even along
     // silhouettes, without changing tile addresses or sample streams.
     let x=(lane&3u)|((lane>>1u)&4u);

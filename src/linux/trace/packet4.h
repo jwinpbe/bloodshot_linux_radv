@@ -3,23 +3,7 @@
 // execute four triangles at a time, in the original leaf order. No change
 // to world transforms, ties, interpolated geometry or generic traversal.
 #pragma once
-#include "world.h"
-
-// Same scalar root entry and degeneracy guards for both walks.
-typedef struct {
-  V o,inv;
-  float start;
-} Slabs;
-static inline Slabs slabs(Ray r,float start) {
-  V inv=1.f/((vabs(r.d)>1.e-30f) ? r.d : rgb(1.e-30f));
-  return (Slabs){r.o,inv,start};
-}
-static inline float entry(Slabs r,const Node *n,float end) {
-  V a=(load3(n->x)-r.o)*r.inv, b=(load3(n->y)-r.o)*r.inv;
-  float near=hi(r.start,peak(vmin(a,b)));
-  float far=lo(end,-peak(-vmax(a,b)));
-  return near<=far ? near : INFINITY;
-}
+#include "slabs.h"
 
 typedef struct { V4 x,y,z; } Vx4;
 typedef int I4 __attribute__((ext_vector_type(4)));

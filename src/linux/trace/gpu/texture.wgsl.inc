@@ -240,6 +240,12 @@ fn surface(h:Hit,r:Ray,time:f32,width:f32,frame:mat3x3f,raster:bool,allowPom:boo
     if(hasMaps) {
         var pitch=width;
         if(raster) {pitch*=min(1.,cam.mapPitch*max(0.,dot(r.d,frame[2])));}
+        if(!hasFullMaps) {
+            if(m.maps.x!=0.) {
+                let uv=footprint(coord,u,v,edge,other,r.d,m.maps.w,pitch,frame);
+                s.base*=textureMap(m.maps.x,true,uv);
+            }
+        } else {
         let baseUv=footprint(coord,u,v,edge,other,r.d,m.maps.w,pitch,frame);
         var uv=baseUv;
         let inst=m.finish.w==0.;
@@ -314,6 +320,7 @@ fn surface(h:Hit,r:Ray,time:f32,width:f32,frame:mat3x3f,raster:bool,allowPom:boo
                 case 10u: {s.ao=mix(1.,saturate(sample.x),saturate(m.spec_tint.w));}
                 default: {}
             }
+        }
         }
     }
     if(painted && (paintDelta.x!=0. || paintDelta.y!=0.)) {

@@ -14,7 +14,8 @@ priv fn shadow_group_mean_r(px: [f32]) -> f32 {
 // mode: 0 = push_area_light, 1 = area_light + set_light_ignore, 2 = studio_light + set_light_ignore
 // blocker: 0 = none, 1 = shadow_group 7 (emissive), 2 = shadow_group 7 + shadow_group 8
 // extra_lights: optional dim pure-green decoy panels behind the wall (15 => 16 total, enabling the SAOH light tree)
-priv fn render_panel_shadow(mode: u32, ignore: u8, blocker: u32, bounces: u32, extra_lights: u32) -> f32
+// size: light side; the group-7 blocker always covers the light as seen from the wall center
+priv fn render_panel_shadow(mode: u32, ignore: u8, blocker: u32, bounces: u32, extra_lights: u32, size: f32) -> f32
     needs { Host } fails { Error } {
     let g = Geometry3D {}
     let panel = g.add(Mesh3D.panel())
@@ -26,10 +27,11 @@ priv fn render_panel_shadow(mode: u32, ignore: u8, blocker: u32, bounces: u32, e
         Trace3D { sample_key: .Some(71u64), spp: 32u32, bounces, firefly_limit: 0.0 })
     s.instance(panel, Transform3D {}.scaled(6.0, 6.0, 1.0),
         Material3D { albedo: v3(0.8, 0.8, 0.8), roughness: 1.0, base_ior: 1.0 })
+    let cover = std.f32.max(1.2, size * 0.55)
     if blocker >= 1u32 {
         // Pure-blue emission keeps the red channel an exact measurement of the area/studio light
         // while exercising an actual emissive effect mesh (with no PointLight3D in the scene).
-        s.instance(panel, Transform3D.at(v3(1.0, 0.0, 1.0)).yaw(std.f32.PI * 0.25).scaled(1.2, 1.2, 1.0),
+        s.instance(panel, Transform3D.at(v3(1.0, 0.0, 1.0)).yaw(std.f32.PI * 0.25).scaled(cover, cover, 1.0),
             Material3D { albedo: v3(0.0, 0.0, 0.0), emission: v3(0.0, 0.0, 4.0), shadow_group: 7u8 })
     }
     if blocker == 2u32 {
@@ -39,8 +41,8 @@ priv fn render_panel_shadow(mode: u32, ignore: u8, blocker: u32, bounces: u32, e
     let pos = v3(2.0, 0.0, 2.0)
     let aim = v3(0.0, 0.0, 0.0)
     let up = v3(0.0, 1.0, 0.0)
-    let w = 0.8f32
-    let h = 0.8f32
+    let w = size
+    let h = size
     let flux = v3(40.0, 0.0, 0.0)
     if mode == 0u32 {
         s.push_area_light(panel, AreaLight { position: pos, target: aim, up, width: w, height: h, flux, ignore })
@@ -68,28 +70,35 @@ priv fn render_panel_shadow(mode: u32, ignore: u8, blocker: u32, bounces: u32, e
 test "bloodshot.gpu: area and studio lights ignore matching Material3D.shadow_group without MIS ghost shadow" {
     provide { Host, std.sys.SystemStdio } {
         for mode in 0..3u32 {
-            let open1 = render_panel_shadow(mode, 0u8, 0u32, 1u32, 0u32)?
-            let blocked1 = render_panel_shadow(mode, 0u8, 1u32, 1u32, 0u32)?
-            let skipped1 = render_panel_shadow(mode, 7u8, 1u32, 1u32, 0u32)?
-            let other1 = render_panel_shadow(mode, 7u8, 2u32, 1u32, 0u32)?
+            let open1 = render_panel_shadow(mode, 0u8, 0u32, 1u32, 0u32, 0.8)?
+            let blocked1 = render_panel_shadow(mode, 0u8, 1u32, 1u32, 0u32, 0.8)?
+            let skipped1 = render_panel_shadow(mode, 7u8, 1u32, 1u32, 0u32, 0.8)?
+            let other1 = render_panel_shadow(mode, 7u8, 2u32, 1u32, 0u32, 0.8)?
             std.sys.Stdio.eprintln("shadow_group mode=$mode b1: open=$open1 blocked=$blocked1 skipped=$skipped1 other=$other1")
             assert open1 > 0.2
             assert blocked1 < open1 * 0.02
             assert std.f32.abs(skipped1 - open1) < open1 * 0.01
             assert other1 < open1 * 0.02
             // At bounces=2, a ray that skips the ignored mesh must take full NEE weight (no 1-MIS ghost shadow).
-            let open2 = render_panel_shadow(mode, 0u8, 0u32, 2u32, 0u32)?
-            let blocked2 = render_panel_shadow(mode, 0u8, 1u32, 2u32, 0u32)?
-            let skipped2 = render_panel_shadow(mode, 7u8, 1u32, 2u32, 0u32)?
+            let open2 = render_panel_shadow(mode, 0u8, 0u32, 2u32, 0u32, 0.8)?
+            let blocked2 = render_panel_shadow(mode, 0u8, 1u32, 2u32, 0u32, 0.8)?
+            let skipped2 = render_panel_shadow(mode, 7u8, 1u32, 2u32, 0u32, 0.8)?
             std.sys.Stdio.eprintln("shadow_group mode=$mode b2: open=$open2 blocked=$blocked2 skipped=$skipped2")
             assert open2 > 0.2
             assert blocked2 < open2 * 0.02
             assert std.f32.abs(skipped2 - open2) < open2 * 0.03
+            // A large, close panel gives BSDF rays a big MIS share, so a missing full-weight correction shows.
+            let open_big = render_panel_shadow(mode, 0u8, 0u32, 2u32, 0u32, 4.4)?
+            let blocked_big = render_panel_shadow(mode, 0u8, 1u32, 2u32, 0u32, 4.4)?
+            let skipped_big = render_panel_shadow(mode, 7u8, 1u32, 2u32, 0u32, 4.4)?
+            std.sys.Stdio.eprintln("shadow_group mode=$mode big: open=$open_big blocked=$blocked_big skipped=$skipped_big")
+            assert blocked_big < open_big * 0.05
+            assert std.f32.abs(skipped_big - open_big) < open_big * 0.03
         }
         // 16 finite lights exercises the SAOH light-tree path (auto-enabled at >= 16) with skipped-ray MIS.
-        let open_lt = render_panel_shadow(0u32, 0u8, 0u32, 2u32, 15u32)?
-        let blocked_lt = render_panel_shadow(0u32, 0u8, 1u32, 2u32, 15u32)?
-        let skipped_lt = render_panel_shadow(0u32, 7u8, 1u32, 2u32, 15u32)?
+        let open_lt = render_panel_shadow(0u32, 0u8, 0u32, 2u32, 15u32, 0.8)?
+        let blocked_lt = render_panel_shadow(0u32, 0u8, 1u32, 2u32, 15u32, 0.8)?
+        let skipped_lt = render_panel_shadow(0u32, 7u8, 1u32, 2u32, 15u32, 0.8)?
         std.sys.Stdio.eprintln("shadow_group lt16 b2: open=$open_lt blocked=$blocked_lt skipped=$skipped_lt")
         assert open_lt > 0.2
         assert blocked_lt < open_lt * 0.02

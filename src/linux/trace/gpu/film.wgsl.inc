@@ -17,16 +17,17 @@ struct Batch {
     fog0:vec4f, fog1:vec4f, baked:u32,
 }
 struct Object {
+    nx:vec4f, ny:vec4f, nz:vec4f, trOrigin:vec4f,
+    mesh:u32, mask:u32, span:u32, light:u32,
     x:vec4f, y:vec4f, z:vec4f, offset:vec4f, base:vec4f,
     emit:vec4f, medium:vec4f, finish:vec4f, optic:vec4f, detail:vec4f,
     maps:vec4f, pbr:vec4f, coat:vec4f, film:vec4f,
     closeX:vec4f, closeY:vec4f, closeZ:vec4f, closeOffset:vec4f,
     cone:vec4f, lamp:vec4f, media:vec4f, scatter:vec4f,
     fuzz:vec4f, surface:vec4f, aux_maps:vec4f, spec_tint:vec4f,
-    nx:vec4f, ny:vec4f, nz:vec4f,
-    mesh:u32, mask:u32, span:u32, light:u32,
 }
-struct Node { low:vec3f, list:u32, high:vec3f, escape:u32, }
+// list is none in an inner node, whose right child is at next.
+struct Node { low:vec3f, list:u32, high:vec3f, next:u32, }
 struct Vertex { a:vec4f, b:vec4f, }
 struct Tables { net:array<u32,65536>, energy:array<vec2f>, }
 struct Pixel {
@@ -40,6 +41,9 @@ struct Pixel {
 @group(0) @binding(6) var<storage,read> tables:Tables;
 @group(0) @binding(7) var<storage,read_write> pixels:array<Pixel>;
 @group(0) @binding(8) var<storage,read_write> aux:array<vec4f>;
+// TreeDepth words for each of 64 lanes, interleaved.
+var<workgroup> bvhStack:array<u32,2560u>;
+var<private> wgLane:u32=0u;
 
 // Set when an input wasn't finished by the pass that owns it. A driver can
 // drop a submission and still signal its fence, so nothing else notices.
@@ -96,6 +100,13 @@ fn right(f:vec3f,roll:f32)->vec3f {
     return cos(radians(roll))*r-sin(radians(roll))*cross(r,f);
 }
 fn lens(time:f32)->Lens {
+    if(!hasMotion) {
+        let p=cam.eye;
+        let q=cam.aim;
+        let f=unit(q.xyz-p.xyz);
+        let r=right(f,cam.bank.x);
+        return Lens(p.xyz,mat3x3f(r,cross(r,f),f),p.w,q.w,cam.sky.w);
+    }
     let t=select(0.,time,cam.closeEye.w!=0.);
     let p=cam.eye+(cam.closeEye-cam.eye)*t;
     let q=cam.aim+(cam.closeAim-cam.aim)*t;

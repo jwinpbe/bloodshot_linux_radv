@@ -92,7 +92,8 @@ fn receive(r:Ray,hit:Hit,time:f32,key:u32)->vec3f {
     return value;
 }
 @compute @workgroup_size(4,4,4)
-fn bake(@builtin(global_invocation_id) id:vec3u) {
+fn bake(@builtin(global_invocation_id) id:vec3u,@builtin(local_invocation_index) lane:u32) {
+    wgLane=lane;
     let size=vec3u(cam.probes.xyz);
     if(any(id>=size)) {return;}
     let index=id.x+size.x*(id.y+size.y*id.z);
