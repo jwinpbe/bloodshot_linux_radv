@@ -227,6 +227,7 @@ jobs:
           # because two of its tests force BLOODSHOT_TRACE=wgpu.
           ./scripts/bloodshot test \
             --only src/verify/scene/scene3d_material_tests.blood \
+            --only src/verify/scene/scene3d_mat_ext_tests.blood \
             --only src/host/tests/pathtrace_linux_guards_tests.blood \
             --only src/host/tests/pathtrace_rough_glass_tests.blood \
             --only src/host/tests/pathtrace_linux_mat_ext_masks_tests.blood \
@@ -240,6 +241,8 @@ jobs:
             --only src/host/tests/pathtrace_crop_pick_tests.blood \
             --only src/host/tests/pathtrace_pick_linux_tests.blood \
             --only src/host/tests/pathtrace_temporal_qa_tests.blood \
+            --only src/host/tests/pathtrace_telephoto_tests.blood \
+            --only src/host/tests/pathtrace_linux_photon_tests.blood \
             --only src/host/tests/session_tests.blood
 
       - name: Run wgpu tile policy and lavapipe fault-injection tests

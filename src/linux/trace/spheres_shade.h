@@ -1,6 +1,7 @@
 // Private analytic ray-sphere/ellipsoid BVH traversal and equirectangular PBR
 // surface evaluation, included solely by src/linux/trace/spheres.c.
 #pragma once
+#include "slabs.h"
 
 static inline uint32_t sp_find_cloud(const PtSphereCloud *clouds, uint32_t n, uint32_t prim) {
   if (n <= 1u) return 0u;
@@ -60,7 +61,7 @@ static inline float sp_slab_entry(V o, V inv, float start, const Node *n, float 
   const V a = (load3(n->x) - o) * inv, b = (load3(n->y) - o) * inv;
   const float near = hi(start, peak(vmin(a, b)));
   const float far = lo(end, -peak(-vmax(a, b)));
-  return near <= far ? near : INFINITY;
+  return near <= far * SlabGuard ? near : INFINITY;
 }
 
 void pt_spheres_hit(const PtSpheres *sp, uint32_t obj_base, Ray r, float time,

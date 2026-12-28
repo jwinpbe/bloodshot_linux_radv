@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "../mac/err_shared.h"
 #include <png.h>
+#include <setjmp.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -72,6 +73,122 @@ static unsigned orientation(const uint8_t *data, size_t size) {
   }
   return 0;
 }
+typedef struct {
+  const uint8_t *data;
+  size_t size, pos;
+} PngMemory;
+
+static void png_memory_read(png_structp png, png_bytep out, png_size_t len) {
+  PngMemory *mem = png_get_io_ptr(png);
+  if (!mem || len > mem->size - mem->pos)
+    png_error(png, "truncated PNG");
+  memcpy(out, mem->data + mem->pos, len);
+  mem->pos += len;
+}
+
+static uint8_t u16_to_u8(uint8_t hi, uint8_t lo) {
+  uint32_t s = ((uint32_t)hi << 8) | lo;
+  return (uint8_t)((s * 255u + 32767u) / 65535u);
+}
+
+// Matches flash_limit.blood's rounding for 16-bit PNGs; the simplified libpng
+// read path truncates the low byte when converting 16-bit samples to RGBA8.
+static bool png_is_16bit(const uint8_t *data, size_t size) {
+  if (size < 33 || png_sig_cmp(data, 0, 8) ||
+      png_get_uint_32(data + 8) != 13 || memcmp(data + 12, "IHDR", 4))
+    return false;
+  uint8_t depth = data[24], color = data[25];
+  return depth == 16 && (color == 0 || color == 2 || color == 4 || color == 6);
+}
+
+static void convert_row16(const uint8_t *src, uint8_t *dst, png_uint_32 w,
+                          int channels) {
+  for (png_uint_32 x = 0; x < w; x++) {
+    const uint8_t *p = src + (size_t)x * (size_t)channels * 2;
+    uint8_t *q = dst + (size_t)x * 4;
+    if (channels >= 3) {
+      q[0] = u16_to_u8(p[0], p[1]);
+      q[1] = u16_to_u8(p[2], p[3]);
+      q[2] = u16_to_u8(p[4], p[5]);
+      q[3] = channels == 4 ? u16_to_u8(p[6], p[7]) : 255u;
+    } else {
+      uint8_t g = u16_to_u8(p[0], p[1]);
+      q[0] = g;
+      q[1] = g;
+      q[2] = g;
+      q[3] = channels == 2 ? u16_to_u8(p[2], p[3]) : 255u;
+    }
+  }
+}
+
+static bool decode_png16(const uint8_t *data, size_t size, unsigned *wp,
+                         unsigned *hp, uint8_t **out) {
+  png_structp png = png_create_read_struct(PNG_LIBPNG_VER_STRING, NULL, NULL, NULL);
+  if (!png)
+    return false;
+  png_infop info = png_create_info_struct(png);
+  if (!info) {
+    png_destroy_read_struct(&png, NULL, NULL);
+    return false;
+  }
+  PngMemory mem = {data, size, 0};
+  uint8_t *pixels = NULL, *raw = NULL, *row = NULL;
+  png_bytep *rows = NULL;
+  bool ok = false;
+  if (setjmp(png_jmpbuf(png)))
+    goto done;
+  png_set_read_fn(png, &mem, png_memory_read);
+  png_read_info(png, info);
+  png_uint_32 w = 0, h = 0;
+  int depth = 0, color = 0, interlace = 0, compression = 0, filter = 0;
+  png_get_IHDR(png, info, &w, &h, &depth, &color, &interlace, &compression,
+               &filter);
+  if (depth != 16 || (color != 0 && color != 2 && color != 4 && color != 6) ||
+      !w || !h || (uint64_t)w * h > 33554432)
+    goto done;
+  int channels = color == 0 ? 1 : color == 2 ? 3 : color == 4 ? 2 : 4;
+  pixels = malloc(4ull * w * h);
+  if (!pixels)
+    goto done;
+  int passes = png_set_interlace_handling(png);
+  png_read_update_info(png, info);
+  png_size_t rowbytes = png_get_rowbytes(png, info);
+  if (rowbytes != (png_size_t)w * (png_size_t)channels * 2)
+    goto done;
+  if (passes <= 1) {
+    row = malloc(rowbytes);
+    if (!row)
+      goto done;
+    for (png_uint_32 y = 0; y < h; y++) {
+      png_read_row(png, row, NULL);
+      convert_row16(row, pixels + (size_t)y * w * 4, w, channels);
+    }
+  } else {
+    raw = malloc((size_t)h * rowbytes);
+    rows = malloc(sizeof(*rows) * (size_t)h);
+    if (!raw || !rows)
+      goto done;
+    for (png_uint_32 y = 0; y < h; y++)
+      rows[y] = raw + (size_t)y * rowbytes;
+    png_read_image(png, rows);
+    for (png_uint_32 y = 0; y < h; y++)
+      convert_row16(rows[y], pixels + (size_t)y * w * 4, w, channels);
+  }
+  png_read_end(png, NULL);
+  *wp = w;
+  *hp = h;
+  *out = pixels;
+  pixels = NULL;
+  ok = true;
+done:
+  free(raw);
+  free(rows);
+  free(row);
+  free(pixels);
+  png_destroy_read_struct(&png, &info, NULL);
+  return ok;
+}
+
 uint64_t bloodshot_image_open_slice(const uint8_t *path, uint64_t len,
                                        uint64_t *meta, uint64_t cap) {
   if (!path || !len || len >= 4096 || memchr(path, 0, len) || !meta || cap < 3)
@@ -95,15 +212,24 @@ uint64_t bloodshot_image_open_slice(const uint8_t *path, uint64_t len,
   fclose(file);
   png_image im = {.version = PNG_IMAGE_VERSION};
   uint8_t *pixels = NULL, *rot = NULL;
-  if (!turn || turn > 8 || !png_image_begin_read_from_memory(&im, data, size))
+  unsigned w = 0, h = 0;
+  if (!turn || turn > 8)
     goto bad;
-  im.format = PNG_FORMAT_RGBA;
-  unsigned w = im.width, h = im.height;
-  if (!w || !h || (uint64_t)w * h > 33554432)
-    goto bad;
-  pixels = malloc(4ull * w * h);
-  if (!pixels || !png_image_finish_read(&im, NULL, pixels, 0, NULL))
-    goto bad;
+  if (png_is_16bit(data, size)) {
+    if (!decode_png16(data, size, &w, &h, &pixels))
+      goto bad;
+  } else {
+    if (!png_image_begin_read_from_memory(&im, data, size))
+      goto bad;
+    im.format = PNG_FORMAT_RGBA;
+    w = im.width;
+    h = im.height;
+    if (!w || !h || (uint64_t)w * h > 33554432)
+      goto bad;
+    pixels = malloc(4ull * w * h);
+    if (!pixels || !png_image_finish_read(&im, NULL, pixels, 0, NULL))
+      goto bad;
+  }
   if (turn != 1) {
     rot = malloc(4ull * w * h);
     if (!rot)

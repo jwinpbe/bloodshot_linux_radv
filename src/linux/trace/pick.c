@@ -43,7 +43,7 @@ typedef struct {
   Ray r;
   V part[3];
   const Material *inside;
-  float start,pdf,width,spread,walked; // walked: the straight way through panes so far
+  float start,pdf,width,spread,walked,last_dist; // walked: straight path through panes; last_dist: clear-shadow MIS
   uint32_t mask;
   unsigned depth;
   bool camera,mirror,receiver,caustic;
@@ -101,7 +101,8 @@ static void arrive(Pick *p,const Beam *b,Hit h) {
   if (b->receiver && b->caustic && !b->inside &&
       ((m->finish.w==BS_DRAW_SPOT && m->lamp.z && w->c[BS_CAM_PHOTONS]) || pt_clear_shadow(w))) return;
   V light=pt_emitted(w,o,b->r.o+h.t*d,-d);
-  float density=pt_light_pdf(&p->solo,o,b->r,h.t,rgb(0),rgb(0));
+  Ray lr=b->last_dist>0 ? (Ray){b->r.o-b->r.d*b->last_dist,b->r.d} : b->r;
+  float density=pt_light_pdf(&p->solo,o,lr,b->last_dist>0 ? h.t+b->last_dist : h.t,rgb(0),rgb(0));
   if (m->finish.w==BS_DRAW_STAR) {
     density=(1-w->env_p)*o->pmf/hi(1.e-20f,TAU*cap_height(m,m->origin.xyz-b->r.o));
     light*=pt_coronal_T(m,b->r,h.t,p->seed)*(b->depth ? 1 : m->base.x);
@@ -259,11 +260,14 @@ static bool cross_glass(Pick *p,Beam *b,Hit h,const Surface *s,float ior,float s
   V d=b->r.d,at=s->p,normal=s->geometric,mirror,through=d,R,T;
   Beam turn=*b;
   if (m->finish.w==BS_DRAW_INSTANCE && m->media.w>0) {
-    float ct,f=fresnel(sat(fabsf(dot(d,s->frame.z))),1/ior,&ct)*sat(specular);
+    float ci=sat(fabsf(dot(d,s->frame.z))),ct;
+    float bare=fresnel(ci,1/ior,&ct);
+    R=(m->film.x>0 ? pt_film(m,ci) : rgb(bare))*sat(specular);
     V beer=exp3(-m->medium.xyz*(m->media.w/hi(ct,.1f)));
-    V tail=vmax(rgb(1)-f*f*(beer*beer),rgb(1.e-6f));
-    R=f+sq(1-f)*f*(beer*beer)/tail;
-    T=sq(1-f)*beer/tail;
+    V omR=rgb(1)-R;
+    V tail=vmax(rgb(1)-(R*R)*(beer*beer),rgb(1.e-6f));
+    R=R+(omR*omR*R)*(beer*beer)/tail;
+    T=(omR*omR)*beer/tail;
     mirror=reflect(d,s->frame.z);
   } else {
     bool pane=m->finish.w==BS_DRAW_PANE,entry=pane ? dot(d,m->z.xyz)<0 : s->front;
@@ -281,13 +285,19 @@ static bool cross_glass(Pick *p,Beam *b,Hit h,const Surface *s,float ior,float s
     if (!pane) b->inside=entry ? m : NULL;
   }
   bool plate=m->finish.w==BS_DRAW_PANE;
+  bool thin_wall=m->finish.w==BS_DRAW_INSTANCE && m->media.w>0;
+  bool cs=thin_wall && ((((uint32_t)m->origin.w&BS_DRAW_TRANSPARENT_SHADOWS_BIT)!=0u) ||
+                        (pt_clear_shadow(p->w) && m->optic.z==0));
   turn.r=(Ray){offset(at,normal),mirror};
   turn.mask=plate ? Indirect : reflection_mask(m);
   turn.mirror=true;
   b->r=(Ray){offset(at,-normal),through};
-  b->pdf=turn.pdf=0;
+  turn.pdf=0;
+  turn.last_dist=0;
+  if (cs && b->pdf>0) b->last_dist+=h.t;
+  else { b->pdf=0; b->last_dist=0; }
   b->start=turn.start=0;
-  if (!plate) { turn.depth=++b->depth; turn.receiver=false; b->caustic=true; }
+  if (!plate) { turn.depth=++b->depth; turn.receiver=false; if (!cs) b->caustic=true; }
   float r=peak(R),t=peak(T);
   // Follow both while they matter, then let one stand for the pair without bias.
   if (b->camera && r>0 && t>0 && peak(b->part[1])>=1.f/64) {

@@ -78,13 +78,21 @@ fn inverseDirection(d:vec3f)->vec3f {
 }
 fn overlaps(b:Node,o:vec3f,inv:vec3f,end:f32)->bool {
     let p=(b.low-o)*inv;let q=(b.high-o)*inv;
-    return max(0.,peak(min(p,q)))<=min(end,-peak(-max(p,q)));
+    return max(0.,peak(min(p,q)))<=min(end,-peak(-max(p,q)))*1.0000004;
+}
+// Canonical endpoint order keeps shared edges strictly antisymmetric under FMA.
+fn wtEdge(p:vec2f,q:vec2f)->f32 {
+    if(all(p==q)) {return 0.;}
+    let flip=(p.x>q.x) || (p.x==q.x && p.y>q.y);
+    let a=select(p,q,flip);let b=select(q,p,flip);
+    let e=a.x*b.y-a.y*b.x;
+    return select(e,-e,flip);
 }
 fn slabEntry(b:Node,o:vec3f,inv:vec3f,end:f32)->f32 {
     let p=(b.low-o)*inv;let q=(b.high-o)*inv;
     let t0=max(0.,peak(min(p,q)));
     let t1=min(end,-peak(-max(p,q)));
-    return select(far,t0,t0<=t1);
+    return select(far,t0,t0<=t1*1.0000004);
 }
 fn closeOffset(span:u32)->u32 {
     if(!hasMotion) {return 0u;}
@@ -161,6 +169,14 @@ fn traverse(r:Ray,t:f32,mask:u32,start:f32,end:f32)->Hit {
                     d=r.d*m.dual;
                 }
                 let invD=inverseDirection(d);
+                let ad=abs(d);
+                let kz=select(select(2u,1u,ad.y>=ad.z),0u,ad.x>=ad.y && ad.x>=ad.z);
+                var kx=select(kz+1u,0u,kz==2u);
+                var ky=select(kx+1u,0u,kx==2u);
+                let dz=d[kz];
+                if(dz==0.) {continue;}
+                if(dz<0.) {let tmp=kx;kx=ky;ky=tmp;}
+                let sz=1./dz;let sx=d[kx]*sz;let sy=d[ky]*sz;
                 var k=objects[id].mesh;
                 var b=nodeAt(k);
                 if(overlaps(b,o,invD,h.t)) {
@@ -193,23 +209,22 @@ fn traverse(r:Ray,t:f32,mask:u32,start:f32,end:f32)->Hit {
                             let count=indexAt(b.list);
                             for(var u=0u;u<count && !stop;u++) {
                                 let ix=b.list+4u*u+1u;
-                                let p=position(indexAt(ix),delta,t);
-                                let ab=position(indexAt(ix+1u),delta,t)-p;
-                                let ac=position(indexAt(ix+2u),delta,t)-p;
-                                let z=cross(d,ac);
-                                let det=dot(ab,z);
-                                if(abs(det)<1.e-28) {continue;}
-                                let s=o-p;
-                                let invDet=1./det;
-                                let x=dot(s,z)*invDet;
-                                if(x<0. || x>1.) {continue;}
-                                let q=cross(s,ab);
-                                let y=dot(d,q)*invDet;
-                                if(y<0. || x+y>1.) {continue;}
-                                let dist=dot(ac,q)*invDet;
+                                let va=position(indexAt(ix),delta,t)-o;
+                                let vb=position(indexAt(ix+1u),delta,t)-o;
+                                let vc=position(indexAt(ix+2u),delta,t)-o;
+                                let pa=vec2f(va[kx]-sx*va[kz],va[ky]-sy*va[kz]);
+                                let pb=vec2f(vb[kx]-sx*vb[kz],vb[ky]-sy*vb[kz]);
+                                let pc=vec2f(vc[kx]-sx*vc[kz],vc[ky]-sy*vc[kz]);
+                                let u0=wtEdge(pc,pb);
+                                let u1=wtEdge(pa,pc);
+                                let u2=wtEdge(pb,pa);
+                                if((u0<0. || u1<0. || u2<0.) && (u0>0. || u1>0. || u2>0.)) {continue;}
+                                let det=u0+u1+u2;
+                                if(det==0.) {continue;}
+                                let dist=(u0*(sz*va[kz])+u1*(sz*vb[kz])+u2*(sz*vc[kz]))/det;
                                 if(!(dist>start && dist<=h.t)) {continue;}
                                 if(dist==h.t && (id>h.id || (id==h.id && indexAt(ix+3u)>=indexAt(h.index+3u)))) {continue;}
-                                h=Hit(dist,vec2f(x,y),id,ix);
+                                h=Hit(dist,vec2f(u1/det,u2/det),id,ix);
                                 if(anyHit) {stop=true; break;}
                             }
                         }
@@ -298,6 +313,14 @@ fn occluded(r:Ray,t:f32,start:f32,end:f32,skip:u32,own:bool)->bool {
                     d=r.d*m.dual;
                 }
                 let invD=inverseDirection(d);
+                let ad=abs(d);
+                let kz=select(select(2u,1u,ad.y>=ad.z),0u,ad.x>=ad.y && ad.x>=ad.z);
+                var kx=select(kz+1u,0u,kz==2u);
+                var ky=select(kx+1u,0u,kx==2u);
+                let dz=d[kz];
+                if(dz==0.) {continue;}
+                if(dz<0.) {let tmp=kx;kx=ky;ky=tmp;}
+                let sz=1./dz;let sx=d[kx]*sz;let sy=d[ky]*sz;
                 var k=objects[id].mesh;
                 var b=nodeAt(k);
                 if(overlaps(b,o,invD,end)) {
@@ -330,20 +353,19 @@ fn occluded(r:Ray,t:f32,start:f32,end:f32,skip:u32,own:bool)->bool {
                             let count=indexAt(b.list);
                             for(var u=0u;u<count && !found;u++) {
                                 let ix=b.list+4u*u+1u;
-                                let p=position(indexAt(ix),delta,t);
-                                let ab=position(indexAt(ix+1u),delta,t)-p;
-                                let ac=position(indexAt(ix+2u),delta,t)-p;
-                                let z=cross(d,ac);
-                                let det=dot(ab,z);
-                                if(abs(det)<1.e-28) {continue;}
-                                let s=o-p;
-                                let invDet=1./det;
-                                let x=dot(s,z)*invDet;
-                                if(x<0. || x>1.) {continue;}
-                                let q=cross(s,ab);
-                                let y=dot(d,q)*invDet;
-                                if(y<0. || x+y>1.) {continue;}
-                                let dist=dot(ac,q)*invDet;
+                                let va=position(indexAt(ix),delta,t)-o;
+                                let vb=position(indexAt(ix+1u),delta,t)-o;
+                                let vc=position(indexAt(ix+2u),delta,t)-o;
+                                let pa=vec2f(va[kx]-sx*va[kz],va[ky]-sy*va[kz]);
+                                let pb=vec2f(vb[kx]-sx*vb[kz],vb[ky]-sy*vb[kz]);
+                                let pc=vec2f(vc[kx]-sx*vc[kz],vc[ky]-sy*vc[kz]);
+                                let u0=wtEdge(pc,pb);
+                                let u1=wtEdge(pa,pc);
+                                let u2=wtEdge(pb,pa);
+                                if((u0<0. || u1<0. || u2<0.) && (u0>0. || u1>0. || u2>0.)) {continue;}
+                                let det=u0+u1+u2;
+                                if(det==0.) {continue;}
+                                let dist=(u0*(sz*va[kz])+u1*(sz*vb[kz])+u2*(sz*vc[kz]))/det;
                                 if(dist>start && dist<=end) {found=true; break;}
                             }
                         }
