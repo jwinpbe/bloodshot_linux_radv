@@ -18,9 +18,9 @@ static bool all_finite(const float *p,size_t n) {
 }
 static bool paint_valid(const float *paint,uint32_t n) {
   for (uint32_t j=0;j<n;j++) {
-    const float *p=paint+8*j;
+    const float *p=paint+8ull*j;
     if (!(p[0]>=0.f && p[0]<=1.f && p[1]>=0.f && p[1]<=1.f && p[2]>=0.f && p[2]<=1.f)) return false;
-    if (!(p[6]>=-1.f && p[6]<=1.f && p[7]>=-1.f && p[7]<=1.f)) return false;
+    if (!(p[6]>=-1.f && p[6]<=1.f && bs_paint_word7_valid(p[7]))) return false;
   }
   return true;
 }
@@ -33,6 +33,7 @@ static void clear(Bank *b) {
   free(b->indices);
   free(b->meshes);
 }
+#include "dyn_patch.h"
 static const char *geometry(Bank *b,Input in,const Patch *pose) {
   if (!in.v || !in.i || !in.s || !in.nv || !in.ni || !in.ns || in.nv%8 || in.ns%4 ||
       in.nv>UINT32_MAX || in.ni>UINT32_MAX || in.ns>UINT32_MAX)
@@ -41,30 +42,53 @@ static const char *geometry(Bank *b,Input in,const Patch *pose) {
   const uint32_t *s=in.s;
   uint64_t cut=8ull*s[ns-4];
   if (cut>=nv) return "invalid Scene3D final mesh";
-  const float *tail=pose ? pose->data : in.v+cut;
-  bool disjoint=8ull*bank_vertices(s[ns-3])==nv-cut;
-  if (pose && ((s[ns-3]&(MotionBit|PaintBit|GroomBit)) || !tail || last!=pose->mesh ||
-               pose->n!=nv-cut || pose->n>256*8 || s[ns-1]>512*3))
-    return "sampled pose must replace the entire final mesh";
-  bool same=b->nv==nv && b->ni==ni && b->ns==ns && !memcmp(b->spans,s,4ull*ns) &&
-            !memcmp(b->indices,in.i,4ull*ni) && !memcmp(b->vertices,in.v,4*cut);
-  if (disjoint) for (size_t k=0;k<ns-4;k+=4) {
-    uint64_t count=bank_vertices(s[k+1]);
-    if (s[k]+count>cut/8) disjoint=false;
-  }
-  if (pose && !disjoint) return "overlapping Scene3D sampled mesh";
-  if (same && !memcmp(b->vertices+cut,tail,4*(nv-cut))) return NULL;
-  if ((!same && !all_finite(in.v,cut)) || !all_finite(tail,nv-cut)) return "non-finite Scene3D vertex";
-  if (same && disjoint && !(s[ns-3]&GroomBit)) {
-    if ((s[ns-3]&PaintBit) && !paint_valid(tail+8*pose_vertices(s[ns-3]),s[ns-3]&CountMask))
-      return "Scene3D paint outside [0,1]";
-    Mesh m={.span=b->meshes[last].span};
-    if (!pt_mesh(&m,tail,in.i)) return "cannot rebuild Scene3D pose";
-    pt_free_tree(&b->meshes[last].tree);
-    b->meshes[last]=m;
-    memcpy(b->vertices+cut,tail,4*(nv-cut));
-    b->version++;
-    return NULL;
+  bool multi=pose && pose->mesh==PatchMultiTag;
+  PatchRec recs[BS_DYN_MESH_MAX_PER_FRAME];
+  uint32_t nrec=0;
+  const float *tail=NULL;
+  if (multi) {
+    if (8ull*bank_vertices(s[ns-3])>nv-cut) return "invalid Scene3D final mesh";
+    const char *perr=parse_multi_patch(pose,s,ns,nv,recs,&nrec);
+    if (perr) return perr;
+    bool contiguous=false;
+    if ((perr=multi_patch_layout(s,ns,nv,recs,nrec,&contiguous))) return perr;
+    bool same_layout=b->meshes && b->nv==nv && b->ni==ni && b->ns==ns &&
+                     !memcmp(b->spans,s,4ull*ns) && !memcmp(b->indices,in.i,4ull*ni);
+    if (same_layout && contiguous) {
+      bool handled=false;
+      perr=update_multi_in_place(b,in,recs,nrec,&handled);
+      if (perr || handled) return perr;
+    }
+  } else {
+    tail=pose ? pose->data : in.v+cut;
+    bool disjoint=8ull*bank_vertices(s[ns-3])==nv-cut;
+    if (pose) {
+      if ((s[ns-3]&(MotionBit|PaintBit|GroomBit)) || !tail || last!=pose->mesh ||
+          pose->n!=nv-cut || !disjoint)
+        return "sampled pose must replace the entire final mesh";
+      if (pose->n>8ull*BS_DYN_MESH_MAX_VERTS || s[ns-1]>BS_DYN_MESH_MAX_INDICES)
+        return "sampled pose exceeds vertex or triangle limit";
+    }
+    bool same=b->nv==nv && b->ni==ni && b->ns==ns && !memcmp(b->spans,s,4ull*ns) &&
+              !memcmp(b->indices,in.i,4ull*ni) && !memcmp(b->vertices,in.v,4*cut);
+    if (disjoint) for (size_t k=0;k<ns-4;k+=4) {
+      uint64_t count=bank_vertices(s[k+1]);
+      if (s[k]+count>cut/8) disjoint=false;
+    }
+    if (pose && !disjoint) return "overlapping Scene3D sampled mesh";
+    if (same && !memcmp(b->vertices+cut,tail,4*(nv-cut))) return NULL;
+    if ((!same && !all_finite(in.v,cut)) || !all_finite(tail,nv-cut)) return "non-finite Scene3D vertex";
+    if (same && disjoint && !(s[ns-3]&GroomBit)) {
+      if ((s[ns-3]&PaintBit) && !paint_valid(tail+8*pose_vertices(s[ns-3]),s[ns-3]&CountMask))
+        return "Scene3D paint outside [0,1]";
+      Mesh m={.span=b->meshes[last].span};
+      if (!pt_mesh(&m,tail,in.i)) return "cannot rebuild Scene3D pose";
+      pt_free_tree(&b->meshes[last].tree);
+      b->meshes[last]=m;
+      memcpy(b->vertices+cut,tail,4*(nv-cut));
+      b->version++;
+      return NULL;
+    }
   }
   Bank next={.nv=nv,.packed_nv=nv,.ni=ni,.ns=ns,.version=b->version+1,.prefix=b->version+1};
   next.vertices=malloc(nv*4ull);
@@ -72,8 +96,15 @@ static const char *geometry(Bank *b,Input in,const Patch *pose) {
   next.spans=malloc(ns*4ull);
   next.meshes=calloc(ns/4,sizeof(Mesh));
   if (!next.vertices || !next.indices || !next.spans || !next.meshes) goto oom;
-  memcpy(next.vertices,in.v,4*cut);
-  memcpy(next.vertices+cut,tail,4*(nv-cut));
+  if (multi) {
+    memcpy(next.vertices,in.v,nv*4ull);
+    for (uint32_t r=0;r<nrec;r++)
+      memcpy(next.vertices+8ull*s[4ull*recs[r].mesh],recs[r].data,4ull*recs[r].words);
+    if (!all_finite(next.vertices,nv)) { clear(&next); return "non-finite Scene3D vertex"; }
+  } else {
+    memcpy(next.vertices,in.v,4*cut);
+    memcpy(next.vertices+cut,tail,4*(nv-cut));
+  }
   memcpy(next.indices,in.i,ni*4ull);
   memcpy(next.spans,in.s,ns*4ull);
   for (size_t k=0;k<ns;k+=4) {
@@ -102,14 +133,12 @@ static const char *geometry(Bank *b,Input in,const Patch *pose) {
     m->span=(Span){s[k],s[k+1],s[k+2],s[k+3]};
     if (!pt_mesh(m,next.vertices+8*s[k],in.i)) goto oom;
   }
-  next.stream=b->stream; next.stream_cap=b->stream_cap;
   clear(b);
   *b=next;
   return NULL;
 oom:
   clear(&next); return "Scene3D mesh allocation failed";
 }
-#include "dynmesh.h"
 
 static bool lens_valid(const float *c) {
   V a=load3(c+BS_CAM_TARGET_X)-load3(c), b=load3(c+BS_CAM_CLOSE_TARGET_X)-load3(c+BS_CAM_CLOSE_EYE_X);
@@ -153,6 +182,7 @@ const char *pt_prepare(Scene *s,Input in,const Patch *pose,unsigned control) {
   pt_mat_ext_reset(s);
   pt_spheres_reset(s);
   pt_mediums_reset(s);
+  pt_reveal_reset(s);
   const float *p=in.p;
   if (!p || in.np<CameraWords+DrawWords || in.np>UINT32_MAX || !integer(p[BS_CAM_HISTORY_EXTRA],0,PriorLimit) ||
       !all_finite(p,in.np)) return "invalid or non-finite Scene3D exposure packet";
@@ -161,10 +191,11 @@ const char *pt_prepare(Scene *s,Input in,const Patch *pose,unsigned control) {
   unsigned stride=in.np/records;
   if (in.np%records || stride<CameraWords+DrawWords || (stride-CameraWords)%DrawWords)
     return "inconsistent Scene3D exposure sizes";
-  bool multi=pose && pose->mesh==PatchMultiTag;
-  if (pose && (p[BS_CAM_HISTORY_COUNT] || p[BS_CAM_HISTORY_EXTRA] || (!multi && p[BS_CAM_CLOSE_TAN_HALF_FOV])))
+  bool multi_pose=pose && pose->mesh==PatchMultiTag;
+  if (pose && (pose->mesh==PatchWindowTag || p[BS_CAM_HISTORY_COUNT] || p[BS_CAM_HISTORY_EXTRA] ||
+               (!multi_pose && p[BS_CAM_CLOSE_TAN_HALF_FOV])))
     return "sampled mesh needs a single spatial pose";
-  const char *err=multi ? overlay_dynamic(&s->bank,in,pose) : geometry(&s->bank,in,pose);
+  const char *err=geometry(&s->bank,in,pose);
   if (err) return err;
   if (in.nm>UINT32_MAX || (in.nm && !in.maps)) return "invalid Scene3D image bank";
   if ((err=pt_maps(&s->maps,in.maps,in.nm))) return err;
@@ -185,17 +216,19 @@ const char *pt_prepare(Scene *s,Input in,const Patch *pose,unsigned control) {
         if (c[BS_CAM_HISTORY_COUNT] || c[BS_CAM_DI_CANDIDATES] || p[BS_CAM_HISTORY_EXTRA])
           return "grooms require spatial paths without guide reuse";
       }
-      if (pose && !multi && q[BS_DRAW_MOTION_SLOT]) return "cannot combine sampled and moving poses";
+      if (pose && !multi_pose && q[BS_DRAW_MOTION_SLOT]) return "cannot combine sampled and moving poses";
       Material m;
       memcpy(&m,q,sizeof m);
+      Material mv=m;
+      if (m.finish.w==BS_DRAW_FOG) mv.media=mv.scatter=mv.fuzz=mv.surface=(V4){0};
       char why[256];
-      if (!pt_material_validate(&m, why, sizeof why)) {
+      if (!pt_material_validate(&mv, why, sizeof why)) {
         static _Thread_local char msg[384];
         unsigned obj = (k - CameraWords) / DrawWords;
         snprintf(msg, sizeof msg, "invalid Scene3D material, image or beam (object %u: %s)", obj, why);
         return msg;
       }
-      if ((err=pt_bind(s->maps,&m,age==0))) return err;
+      if ((err=pt_bind(s->maps,&mv,age==0))) return err;
       if (!m.finish.w && !integer(m.close_x.w,0,4)) return "invalid Scene3D fire material";
       if (!m.finish.w && m.close_x.w==4 && (s->bank.meshes[(unsigned)q[BS_DRAW_MESH_SLOT]].span.count&PaintBit))
         return "Scene3D burning foliage requires unpainted blades";
@@ -206,9 +239,22 @@ const char *pt_prepare(Scene *s,Input in,const Patch *pose,unsigned control) {
         contact=true;
       }
       if (m.finish.w==BS_DRAW_FOG) {
-        if (fog || m.cone.x<0 || m.cone.y<0 || m.cone.w<0 || m.lamp.x<0 ||
-            m.lamp.w!=sat(m.lamp.w) || !(fabsf(m.detail.z)<1) || !nonnegative(m.emit.xyz))
+        float sky_dist=q[BS_FOG_SKY_DISTANCE_M],sky_blend=q[BS_FOG_SKY_BLEND];
+        float fog_var=q[BS_FOG_VARIATION],fog_freq=q[BS_FOG_FREQUENCY];
+        float fog_time=q[BS_FOG_TIME_S],fog_loop=q[BS_FOG_LOOP_HZ];
+        if (fog || !(m.cone.x>=0) || !(m.cone.y>=0) || !isfinite(m.cone.z) || !(m.cone.w>=0) || !(m.lamp.x>=0) ||
+            m.lamp.w!=sat(m.lamp.w) || !(fabsf(m.detail.z)<1) || !nonnegative(m.emit.xyz) ||
+            !isfinite(sky_dist) || sky_dist<0 || !isfinite(sky_blend) || sky_blend<0 || sky_blend>1 ||
+            !isfinite(fog_var) || fog_var<0 || fog_var>1 || !isfinite(fog_freq) || fog_freq<=0 ||
+            !isfinite(fog_time) || !isfinite(fog_loop) || fog_loop<0)
           return "invalid Scene3D fog settings";
+        float lobe_g=q[BS_FOG_AIR_LOBE_G],lobe_w=q[BS_FOG_AIR_LOBE_WEIGHT];
+        float air_fall=q[BS_FOG_AIR_HEIGHT_FALLOFF],air_base=q[BS_FOG_AIR_BASE_Y];
+        float air_loop=q[BS_FOG_AIR_LOOP_HZ],air_firefly=q[BS_FOG_AIR_FIREFLY];
+        if (!isfinite(lobe_g) || fabsf(lobe_g)>=1 || !isfinite(lobe_w) || lobe_w<0 || lobe_w>1 ||
+            !isfinite(air_fall) || air_fall<0 || !isfinite(air_base) ||
+            !isfinite(air_loop) || air_loop<0 || !isfinite(air_firefly) || air_firefly<0)
+          return "invalid Scene3D air settings";
         fog=true;
       }
       if (m.finish.w==BS_DRAW_BURST_JET) {
@@ -263,6 +309,7 @@ const char *pt_prepare(Scene *s,Input in,const Patch *pose,unsigned control) {
   pt_mat_ext_commit(s);
   pt_spheres_commit(s);
   pt_mediums_commit(s);
+  pt_reveal_commit(s);
   return NULL;
 }
 
@@ -273,7 +320,7 @@ static Box box_transform(Box b,Pose p) {
 }
 const char *pt_world(World *w,Scene *s,const float *c) {
   uint32_t count=(s->stride-CameraWords)/DrawWords;
-  *w=(World){.bank=&s->bank,.maps=s->maps,.c=c,.count=count};
+  *w=(World){.bank=&s->bank,.maps=s->maps,.c=c,.count=count,.fog3=(V4){0.f,0.f,0.f,0.02f},.reveal=s->reveal.mode!=0u};
   // Jitter already integrates a film pixel. Prefilter the remaining
   // stratum (two samples per axis), not another whole film pixel per ray.
   // The angular pitch multiplies forward depth, not slant distance. Keep
@@ -318,6 +365,10 @@ const char *pt_world(World *w,Scene *s,const float *c) {
       w->fog1=(V4){m->emit.x,m->emit.y,m->emit.z,m->lamp.w};
       w->fog_sun_inscatter=m->lamp.x;
       w->fog_anisotropy=m->detail.z;
+      w->fog3=m->media;
+      w->fog4=(V4){m->scatter.x,m->scatter.y,0.f,0.f};
+      w->air0=m->fuzz;
+      w->air1=(V4){m->surface.x,m->surface.y,0.f,0.f};
     }
     if (kind==BS_DRAW_INSTANCE && !((uint32_t)m->origin.w&1u)) hidden=true;
     o->mask=field ? 0 : kind==BS_DRAW_BOUNCE_CARD ? scrim_bit(m) : hidden ? Shadow|Indirect : Primary|Shadow|Indirect;
@@ -349,7 +400,7 @@ const char *pt_world(World *w,Scene *s,const float *c) {
     w->panes|=kind==BS_DRAW_PANE || kind==BS_DRAW_OPTICAL_SHELL ||
               (kind==BS_DRAW_INSTANCE && ((uint32_t)m->origin.w&BS_DRAW_TRANSPARENT_SHADOWS_BIT)) ||
               (o->ext && (o->ext->sheer&BS_MAT_EXT_SHEER_COVER_MASK)!=0u);
-    w->dispersion|=m->optic.z>0;
+    w->dispersion|=m->medium.w>1.f && m->optic.z>0.f;
     if (kind>0 && peak(m->emit.xyz)>0) {
       o->area=norm(cross(m->x.xyz,m->y.xyz))*(kind==BS_DRAW_STAR ? PI : 1);
       float pmf=(float)sqrt((double)o->area*peak(m->emit.xyz));

@@ -29,24 +29,25 @@ pub fn RigidTrack.sample(track: RigidTrack, body: u32, t: f32) -> BodyPose {
     if bc == 0 || fc == 0 || bi >= bc || track.poses.len() < bc * fc {
         return BodyPose {}
     }
-    if fc == 1 || !(track.sample_dt > 1.0e-9f32) || t <= track.start_t {
+    if fc == 1 || !(track.sample_dt > 1.0e-9f32) || !(t > track.start_t) {
         return track.poses[bi]
     }
     let rel = (t - track.start_t) / track.sample_dt
-    let max_f = (fc - 1).to_f32()
-    if rel >= max_f {
-        return track.poses[(fc - 1) * bc + bi]
+    if !(rel > 0.0f32) { return track.poses[bi] }
+    let last = fc - 1
+    if rel >= last.to_f32() {
+        return track.poses[last * bc + bi]
     }
-    let f0 = std.f32.floor(rel).to_u64()
-    let f1 = std.num.min<u64>(f0 + 1, fc - 1)
+    let f0 = std.num.min<u64>(std.f32.floor(rel).to_u64(), last)
+    let f1 = std.num.min<u64>(f0 + 1, last)
     let u = rel - f0.to_f32()
     let p0 = track.poses[f0 * bc + bi]
     let p1 = track.poses[f1 * bc + bi]
     BodyPose {
-        position: vector_lerp(p0.position, p1.position, u)
+        position: V3.lerp(p0.position, p1.position, u)
         rotation: RigidQuat.slerp(p0.rotation, p1.rotation, u)
-        velocity: vector_lerp(p0.velocity, p1.velocity, u)
-        angular_velocity: vector_lerp(p0.angular_velocity, p1.angular_velocity, u)
+        velocity: V3.lerp(p0.velocity, p1.velocity, u)
+        angular_velocity: V3.lerp(p0.angular_velocity, p1.angular_velocity, u)
     }
 }
 
@@ -61,23 +62,24 @@ pub fn RigidTrack.sample_wheel(track: RigidTrack, wheel: u32, t: f32) -> Option<
     let fc = track.frame_count.to_u64()
     let wi = wheel.to_u64()
     if wc == 0 || fc == 0 || wi >= wc || track.wheels.len() < wc * fc { return .None }
-    if fc == 1 || !(track.sample_dt > 1.0e-9f32) || t <= track.start_t {
+    if fc == 1 || !(track.sample_dt > 1.0e-9f32) || !(t > track.start_t) {
         return .Some(track.wheels[wi].clone())
     }
     let rel = (t - track.start_t) / track.sample_dt
-    let max_f = (fc - 1).to_f32()
-    if rel >= max_f {
-        return .Some(track.wheels[(fc - 1) * wc + wi].clone())
+    if !(rel > 0.0f32) { return .Some(track.wheels[wi].clone()) }
+    let last = fc - 1
+    if rel >= last.to_f32() {
+        return .Some(track.wheels[last * wc + wi].clone())
     }
-    let f0 = std.f32.floor(rel).to_u64()
-    let f1 = std.num.min<u64>(f0 + 1, fc - 1)
+    let f0 = std.num.min<u64>(std.f32.floor(rel).to_u64(), last)
+    let f1 = std.num.min<u64>(f0 + 1, last)
     let u = rel - f0.to_f32()
     let w0 = track.wheels[f0 * wc + wi].clone()
     let w1 = track.wheels[f1 * wc + wi].clone()
     .Some(WheelSample {
         t
         compression: w0.compression + (w1.compression - w0.compression) * u
-        contact_point: vector_lerp(w0.contact_point, w1.contact_point, u)
+        contact_point: V3.lerp(w0.contact_point, w1.contact_point, u)
         normal_load: w0.normal_load + (w1.normal_load - w0.normal_load) * u
         long_slip: w0.long_slip + (w1.long_slip - w0.long_slip) * u
         lat_slip: w0.lat_slip + (w1.lat_slip - w0.lat_slip) * u
@@ -85,7 +87,7 @@ pub fn RigidTrack.sample_wheel(track: RigidTrack, wheel: u32, t: f32) -> Option<
         spin_angle: w0.spin_angle + (w1.spin_angle - w0.spin_angle) * u
         omega: w0.omega + (w1.omega - w0.omega) * u
         steer_rad: w0.steer_rad + (w1.steer_rad - w0.steer_rad) * u
-        forward: vector_unit_or(vector_lerp(w0.forward, w1.forward, u), w0.forward)
+        forward: vector_unit_or(V3.lerp(w0.forward, w1.forward, u), w0.forward)
         ..w0
     })
 }
@@ -213,8 +215,7 @@ pub fn RigidWorld.set_vehicle_input(mut w: RigidWorld, vehicle: u32, input: Vehi
 pub fn RigidWorld.apply_impulse(mut w: RigidWorld, body: u32, impulse: V3, world_point: V3) {
     let bi = body.to_u64()
     if bi >= w.bodies.len() || w.bodies[bi].is_static || !vector_finite(impulse) { return }
-    w.bodies[bi].sleeping = false
-    w.bodies[bi].sleep_timer = 0.0f32
+    enqueue_island_seed(mut w.bodies, mut w.scratch.wake_queue, body)
     let r = world_point.sub(w.bodies[bi].pos)
     w.bodies[bi].vel = w.bodies[bi].vel.add(impulse.mul(w.bodies[bi].inv_mass))
     w.bodies[bi].omega = w.bodies[bi].omega.add(matrix_mul_vec(w.bodies[bi].inv_inertia_world, r.cross(impulse)))
@@ -420,13 +421,11 @@ priv fn RigidWorld.gather_contacts(mut w: RigidWorld, dt: f32, mut sc: RigidScra
                 if raw.is_empty() { continue }
                 // Wake a sleeping partner only when the awake partner exceeds the wake
                 // hysteresis band so resting stacks settle instead of ping-ponging awake.
-                if !w.bodies[ai].is_static && w.bodies[ai].sleeping && body_can_wake_partner(w.bodies[bi]) {
-                    w.bodies[ai].sleeping = false
-                    w.bodies[ai].sleep_timer = 0.0f32
+                if body_can_wake_partner(w.bodies[bi]) {
+                    enqueue_body_wake(mut w.bodies, mut sc.wake_queue, a_u32)
                 }
-                if !w.bodies[bi].is_static && w.bodies[bi].sleeping && body_can_wake_partner(w.bodies[ai]) {
-                    w.bodies[bi].sleeping = false
-                    w.bodies[bi].sleep_timer = 0.0f32
+                if body_can_wake_partner(w.bodies[ai]) {
+                    enqueue_body_wake(mut w.bodies, mut sc.wake_queue, b_u32)
                 }
                 for rc in raw {
                     let key = hash_contact_key(a_u32, b_u32, sa.to_u32(), sb.to_u32(), rc.feature)
@@ -448,22 +447,12 @@ priv fn RigidWorld.substep(mut w: RigidWorld, dt: f32) {
     let cfg = w.config
     let nb = w.bodies.len()
 
-    // Wake dynamic bodies connected by an unbroken joint or glue bond to an awake dynamic partner.
-    for ji in 0..w.joints.len() {
-        if w.joints[ji].broken { continue }
-        if w.joints[ji].spec.body_b is .Some(jb) {
-            let ai = w.joints[ji].spec.body_a.to_u64()
-            let bi = jb.to_u64()
-            if w.bodies[ai].is_static || w.bodies[bi].is_static { continue }
-            if w.bodies[ai].sleeping != w.bodies[bi].sleeping {
-                w.bodies[ai].sleeping = false; w.bodies[ai].sleep_timer = 0.0f32
-                w.bodies[bi].sleeping = false; w.bodies[bi].sleep_timer = 0.0f32
-            }
-        }
-    }
-    wake_glue_clusters(w.glue_bonds, mut w.bodies)
+    let sc = std.mem.replace(mut w.scratch, RigidScratch {})
+    // Wake dynamic islands linked to awake joint/glue partners or queued impulses.
+    seed_constraint_partner_wakes(mut w, mut sc)
 
-    // 1. Integrate external forces, gravity, damping, and energy-clamped 3x3 gyroscopic torque.
+    // 1. Integrate external forces, gravity, external torques, and damping.
+    //    Torque-free gyroscopic coupling is integrated jointly with orientation in step 7.
     for i in 0..nb {
         w.bodies[i].pseudo_vel = v3(0.0, 0.0, 0.0)
         w.bodies[i].pseudo_omega = v3(0.0, 0.0, 0.0)
@@ -480,45 +469,64 @@ priv fn RigidWorld.substep(mut w: RigidWorld, dt: f32) {
         let ld = 1.0f32 / (1.0f32 + w.bodies[i].linear_damping * dt)
         w.bodies[i].vel = vector_clamp_len(v.mul(ld), cfg.max_linear_speed)
 
-        let r = matrix_from_quat(w.bodies[i].rot)
-        let wl = matrix_transpose_vec(r, w.bodies[i].omega)
-        let il = w.bodies[i].inertia_local
-        let iil = w.bodies[i].inv_inertia_local
-        let ang_mom = matrix_mul_vec(il, wl)
-        let ke_before = wl.dot(ang_mom)
-        let gyro = wl.cross(ang_mom).mul(-1.0f32)
-        let wl_next = wl.add(matrix_mul_vec(iil, gyro).mul(dt))
-        let ke_after = wl_next.dot(matrix_mul_vec(il, wl_next))
-        if ke_after > ke_before && ke_after > 1.0e-12f32 && ke_before >= 0.0f32 {
-            wl_next = wl_next.mul(std.f32.sqrt(ke_before / ke_after))
-        }
-        let om = matrix_mul_vec(r, wl_next).add(matrix_mul_vec(w.bodies[i].inv_inertia_world, w.bodies[i].torque).mul(dt))
+        let om = w.bodies[i].omega.add(matrix_mul_vec(w.bodies[i].inv_inertia_world, w.bodies[i].torque).mul(dt))
         let ad = 1.0f32 / (1.0f32 + w.bodies[i].angular_damping * dt)
         w.bodies[i].omega = vector_clamp_len(om.mul(ad), cfg.max_angular_speed)
         w.bodies[i].force = v3(0.0, 0.0, 0.0)
         w.bodies[i].torque = v3(0.0, 0.0, 0.0)
     }
 
-    let sc = std.mem.replace(mut w.scratch, RigidScratch {})
-
     // 2. Vehicle suspension & tire forces.
     step_vehicles(mut w, dt, mut sc)
+    propagate_sleeping_island_wake(mut w, mut sc)
 
     // 3. SAP broadphase + narrowphase contact generation & joint/glue setup.
     w.gather_contacts(dt, mut sc)
-    wake_glue_clusters(w.glue_bonds, mut w.bodies)
+    propagate_sleeping_island_wake(mut w, mut sc)
     prepare_joints(mut w.joints, w.bodies)
     prepare_glue_bonds(mut w.glue_bonds, w.bodies)
     warm_start_contacts(sc.constraints, mut w.bodies)
 
-    // 4. Sequential-impulse velocity iterations.
-    let v_iters = std.num.max<u32>(cfg.velocity_iters, 1u32).to_u64()
+    // 4. Sequential-impulse velocity iterations (adaptive stack budget + convergence early-out).
+    let has_constraints = !sc.constraints.is_empty() || !w.joints.is_empty() || !w.glue_bonds.is_empty()
+    let v_budget = if has_constraints {
+        velocity_iter_budget(w.bodies, w.hulls, sc.constraints, cfg, dt, mut sc.stack_depth, mut sc.support_edges)
+    } else {
+        0u32
+    }
+    if cfg.squeeze_relief {
+        v_budget = apply_world_squeeze(w.bodies, w.joints, cfg, dt, v_budget, mut sc)
+    } else {
+        sc.last_squeezed = 0u32
+    }
+    let v_iters = v_budget.to_u64()
+    let tol_sq_opt: Option<f32> = if v_iters > 2u64 { convergence_tol_sq(cfg.gravity, dt) } else { .None }
+    let tol_sq = tol_sq_opt ?? 0.0f32
+    let can_early_out = tol_sq_opt.is_some()
+    if can_early_out {
+        prepare_convergence_buffers(w.bodies, mut sc.body_radius_sq, mut sc.prev_vel, mut sc.prev_omega)
+    }
+    let used_iters: u32 = 0u32
     for vi in 0..v_iters {
+        // Always complete at least one symmetric forward+backward pair before checking.
+        let check_conv = can_early_out && vi >= 1u64 && vi + 1u64 < v_iters && (!cfg.tgs_enabled || (vi & 1u64) == 1u64)
+        if check_conv {
+            capture_body_velocities(w.bodies, mut sc.prev_vel, mut sc.prev_omega)
+        }
         let rev = cfg.tgs_enabled && (vi & 1u64) == 1u64
         solve_joints_velocity(mut w.joints, mut w.bodies, dt)
         solve_glue_velocity(mut w.glue_bonds, mut w.bodies)
         solve_contacts_velocity(mut sc.constraints, mut w.bodies, rev)
+        if sc.last_squeezed > 0u32 {
+            transmit_squeeze_pairs(mut sc.constraints, sc.squeeze.pairs, mut w.bodies)
+        }
+        used_iters += 1u32
+        if check_conv && velocities_converged(w.bodies, sc.body_radius_sq, sc.prev_vel, sc.prev_omega, tol_sq) {
+            break
+        }
     }
+    sc.last_vel_budget = v_budget
+    sc.last_vel_iters = used_iters
 
     // 5. Positional stabilization (TGS incremental-pose or split-impulse; zero fake bounce energy).
     let p_iters = cfg.position_iters.to_u64()
@@ -535,8 +543,11 @@ priv fn RigidWorld.substep(mut w: RigidWorld, dt: f32) {
     // 6. Finalize warm-start cache, soft-ground drag, contact events, and joint/glue breaks.
     let next_t = w.time + dt
     finalize_contacts(sc.constraints, mut w.bodies, mut w.warm_cache, mut w.contacts, cfg, next_t, dt)
+    let breaks_before = w.breaks.len()
+    let glue_breaks_before = w.glue_breaks.len()
     finalize_joints(mut w.joints, w.bodies, mut w.joint_pair_counts, next_t, mut w.breaks)
-    finalize_glue_bonds(mut w.glue_bonds, w.bodies, mut w.joint_pair_counts, next_t, mut w.glue_breaks)
+    finalize_glue_bonds(mut w.glue_bonds, w.bodies, mut w.joint_pair_counts, cfg.gravity, dt, next_t, mut sc, mut w.glue_breaks)
+    propagate_post_solve_wakes(mut w, mut sc, dt, breaks_before, glue_breaks_before)
 
     // 7. Integrate poses (with swept TOI CCD for fast bodies) and update sleeping + AABBs.
     for i in 0..nb {
@@ -553,9 +564,14 @@ priv fn RigidWorld.substep(mut w: RigidWorld, dt: f32) {
         if use_ccd {
             w.bodies[i].pos = w.bodies[i].pos.add(dp)
             ccd_integrate_body(mut w, i, dt, next_t, mut sc)
+            propagate_sleeping_island_wake(mut w, mut sc)
         } else {
             w.bodies[i].pos = w.bodies[i].pos.add(v.add(pv).mul(dt)).add(dp)
-            let q1 = quaternion_integrate(w.bodies[i].rot, om.add(pom), dt)
+            let (q0, om1) = integrate_free_rotation(
+                w.bodies[i].rot, om, w.bodies[i].inertia_local, w.bodies[i].inv_inertia_local, dt,
+            )
+            w.bodies[i].omega = vector_clamp_len(om1, cfg.max_angular_speed)
+            let q1 = quaternion_integrate(q0, pom, dt)
             w.bodies[i].rot = quaternion_integrate(q1, dr, 1.0f32)
         }
         rigid_body_refresh(mut w.bodies[i], w.hulls)
@@ -584,7 +600,13 @@ priv fn RigidWorld.substep(mut w: RigidWorld, dt: f32) {
 pub fn RigidWorld.step(mut w: RigidWorld, dt: f32) {
     if !(dt > 0.0f32) || !std.f32.is_finite(dt) { return }
     let hz = std.num.clamp<u32>(w.config.substep_hz, 60u32, 2400u32).to_f32()
-    let base_steps = std.num.max<u64>(std.f32.ceil(dt * hz).to_u64(), 1u64)
+    let raw_steps = dt.to_f64() * hz.to_f64()
+    if !(raw_steps > 0.0) { return }
+    let base_steps = if !std.f64.is_finite(raw_steps) || raw_steps >= 4096.0 {
+        4096u64
+    } else {
+        std.num.clamp<u64>(std.f32.ceil(dt * hz).to_u64(), 1u64, 4096u64)
+    }
     let h = dt / base_steps.to_f32()
     for _ in 0..base_steps {
         let max_v2 = 0.0f32
@@ -594,7 +616,9 @@ pub fn RigidWorld.step(mut w: RigidWorld, dt: f32) {
             if v2 > max_v2 { max_v2 = v2 }
         }
         let travel = std.f32.sqrt(max_v2) * h
-        let extra = if travel > 0.25f32 {
+        let extra = if !std.f32.is_finite(travel) || travel >= 1.0f32 {
+            4u64
+        } else if travel > 0.25f32 {
             std.num.clamp<u64>(std.f32.ceil(travel / 0.25f32).to_u64(), 1u64, 4u64)
         } else {
             1u64

@@ -15,7 +15,7 @@ executable. You can ask it for a single frame, change the lighting without recom
 render the whole film with sound.
 
 This unofficial fork extends the Linux Vulkan path tracer in [Bloodshot](https://github.com/anomalyco/bloodshot).
-On a Radeon 8060S, [frame 57 of Celadon](#benchmark) took 1.75 seconds to render with this fork
+On a Radeon 8060S, [frame 57 of Celadon](#benchmark) took 1.75 seconds to render with fork revision `d3216db`
 and 2.75 seconds with [upstream `778c7fd`](https://github.com/anomalyco/bloodshot/commit/778c7fd).
 Both builds produced the same PNG.
 
@@ -28,8 +28,7 @@ The fork ships as source only. Anomaly doesn't maintain, endorse, or support it.
   photon-caustic renders and adds `--session`, so adjusting a small part of a shot can trace
   just that region on either the CPU or GPU. [Some effects need the whole frame](#when-a-crop-still-takes-as-long-as-a-frame).
 - Upstream renders `SphereCloud3D` on the CPU. This fork also handles plain, moving,
-  stretched and tinted spheres on the GPU. The [multi-mesh support](THIRD-PARTY-NOTICES.md)
-  adapted from `lolwierd/bloodshot` lets one pose update move several `DynamicMesh3D` meshes.
+  stretched and tinted spheres on the GPU.
 - At a silhouette, `Air3D` applies haze in proportion to how much of the pixel the object covers.
 - Bloodshot checks that the GPU finished each pass. If a pass goes missing, the render
   stops with an error so pixels from an earlier pass can't slip into the frame.
@@ -116,8 +115,8 @@ to require Vulkan or `BLOODSHOT_TRACE=cpu` to use the CPU throughout.
 | CPU only | `Material3D` masks, weathering, `triplanar_scale`, `weave`, `dielectric_priority` and `specular_aa` |
 | CPU and GPU | Rough glass and nested glass with equal priorities |
 | CPU only | `SphereCloud3D` texture maps and per-sphere rotations |
-| CPU only | `Vol3D`, `Medium3D`, `Environment3D.linear_filter`, `alpha_map`, `holdout`, matte and light-group AOVs |
-| Requires MetalRT on macOS | `pass_reveal`, cryo fields, plume exclusion boxes and extended plume controls |
+| CPU only | `pass_reveal`, `Vol3D`, `Medium3D`, `Environment3D.linear_filter`, `alpha_map`, `holdout`, matte and light-group AOVs |
+| Requires MetalRT on macOS | cryo fields, plume exclusion boxes and extended plume controls |
 | Requires MetalRT on macOS | Camera `cats_eye`, `anamorphic_squeeze`, tilt and shift |
 | Requires MetalRT on macOS | `sun_caustics` with photons, `trace_detail 2` and `temporal_merge` |
 
@@ -133,20 +132,17 @@ Flat 2D shots and temporal 3D renders also use the full frame.
 
 ### Limits and known issues
 
-- Transparent shadows can come out too dark where glass objects overlap. Both this fork
-  and upstream `778c7fd` fail the same [absorption test](src/host/tests/pathtrace_optics_tests.blood#L204)
-  on Linux.
 - If the driver reports a lost GPU device, Bloodshot can create a fresh one on the next
   render. If the loss happens while `wgpu-native` submits work or checks for completion,
   the process can abort. In that case, restart the render.
 
 ## Benchmark
 
-We rendered frame 57 of Celadon at 1920×1080 with 48 samples per pixel on the Vulkan
+At fork revision `d3216db`, we rendered frame 57 of Celadon at 1920×1080 with 48 samples per pixel on the Vulkan
 backend. The first row includes process startup. The second measures another render
 with the scene already loaded. Both rows show medians.
 
-| Render | Upstream `778c7fd` | This fork | Speedup |
+| Render | Upstream `778c7fd` | Fork `d3216db` | Speedup |
 | --- | ---: | ---: | ---: |
 | New process (`--still`) | 2750 ms | 1754 ms | 1.57× |
 | Open session (`--session`) | 2595 ms | 1615 ms | 1.61× |
@@ -164,7 +160,7 @@ Other Linux GPUs and Mesa versions haven't been tested.
 <details>
 <summary>Reproduce the benchmark</summary>
 
-Clone upstream beside this checkout and select the same revision.
+Use a checkout of this fork at `d3216db` and clone the matching upstream baseline beside it.
 
 ```sh
 git clone https://github.com/anomalyco/bloodshot ../bloodshot-stock

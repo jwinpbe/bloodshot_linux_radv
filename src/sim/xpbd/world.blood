@@ -23,7 +23,7 @@ pub fn XpbdWorld.new(config: XpbdConfig) -> XpbdWorld {
     }
     XpbdWorld {
         cfg, wind: XpbdWind {}, time_s: 0.0, step_count: 0, tear_count: 0,
-        bodies: [], particles: [], tris: [], dists: [], bends: [], tets: [],
+        bodies: [], particles: [], tris: [], dists: [], bends: [], tets: [], tet_plastic: [],
         rod_segs: [], rod_bends: [], rod_twists: [], pins: [], colliders: [],
         tear_records: [],
         tear_seen: Set.new<u64>(),
@@ -74,6 +74,8 @@ pub fn XpbdWorld.set_pin_target(mut w: XpbdWorld, vertex: u32, target: V3) {
 /// Append a rigid analytic collider and return its slot index.
 pub fn XpbdWorld.push_collider(mut w: XpbdWorld, collider: XpbdCollider) -> u32 {
     let slot = w.colliders.len().to_u32()
+    w.prev_colliders.push(clone_xpbd_collider(collider))
+    w.target_colliders.push(clone_xpbd_collider(collider))
     w.colliders.push(clone_xpbd_collider(collider))
     slot
 }
@@ -81,7 +83,9 @@ pub fn XpbdWorld.push_collider(mut w: XpbdWorld, collider: XpbdCollider) -> u32 
 /// Replace the collider at `slot` (no-op if out of range).
 pub fn XpbdWorld.set_collider(mut w: XpbdWorld, slot: u32, collider: XpbdCollider) {
     let idx = slot.to_u64()
-    if idx < w.colliders.len() { w.colliders[idx] = clone_xpbd_collider(collider) }
+    if idx >= w.colliders.len() { return }
+    if !colstep_xpbd_same_kind(w.prev_colliders[idx].shape, collider.shape) { w.prev_colliders[idx] = clone_xpbd_collider(collider) }
+    w.colliders[idx] = clone_xpbd_collider(collider)
 }
 
 /// Set the ambient wind and deterministic turbulent gust field.
@@ -167,11 +171,14 @@ priv fn XpbdWorld.step_with_capture(
     let comp = std.mem.replace(mut sc.comp, [])
     let supported = std.mem.replace(mut sc.supported, [])
     let v_pre = std.mem.replace(mut sc.v_pre, [])
+    let pin_start = std.mem.replace(mut sc.pin_start, [])
+    snapshot_xpbd_pin_starts(mut w, mut pin_start, dt)
     let has_solids = !w.colliders.is_empty()
+    let cols_moved = if has_solids { colstep_xpbd_begin(w.prev_colliders, w.colliders, mut w.target_colliders) } else { false }
     if has_solids { fill_scratch_vec(mut v_pre, np, zero) } else { v_pre.clear() }
     fill_scratch_vec(mut pred, np, zero)
     fill_scratch_vec(mut comp, np, zero)
-    let can_rest = w.can_damp_resting_cloth()
+    let can_rest = !cols_moved && w.can_damp_resting_cloth()
     if can_rest {
         if sc.step_start.len() == np {
             for i in 0..np { sc.step_start[i] = w.particles[i].pos }
@@ -192,6 +199,7 @@ priv fn XpbdWorld.step_with_capture(
     }
 
     for sub in 0..substeps {
+        if cols_moved && substeps > 1 { colstep_xpbd_apply(w.prev_colliders, w.target_colliders, mut w.colliders, sub, substeps) }
         apply_xpbd_aero_with(mut w, h, mut sc)
         w.damp_cloth_deformation(h, CLOTH_DEFORM_DAMP_RATE)
         for i in 0..np {
@@ -209,7 +217,7 @@ priv fn XpbdWorld.step_with_capture(
                 w.particles[i].pos = next
             }
         }
-        apply_xpbd_pins(mut w)
+        apply_xpbd_pins(mut w, pin_start.view_of(), sub, substeps)
         for s in mut w.rod_segs {
             s.prev_twist = s.twist
             if s.inv_inertia > 0.0 {
@@ -224,7 +232,7 @@ priv fn XpbdWorld.step_with_capture(
             solve_xpbd_lra(mut w)
             solve_xpbd_tets(mut w, h2)
             solve_xpbd_rods(mut w, h2)
-            apply_xpbd_pins(mut w)
+            apply_xpbd_pins(mut w, pin_start.view_of(), sub, substeps)
         }
 
         // Split-impulse: recover elastic/constraint velocity BEFORE contact position
@@ -247,6 +255,7 @@ priv fn XpbdWorld.step_with_capture(
             }
             pred[i] = w.particles[i].pos
         }
+        restore_xpbd_pin_vels(mut w, pin_start.view_of(), dt)
 
         if track_support {
             for i in 0..np { supported[i] = v3(0.0, 0.0, 0.0) }
@@ -270,7 +279,7 @@ priv fn XpbdWorld.step_with_capture(
             }
         }
         v_pre = std.mem.replace(mut w.scratch.v_pre, [])
-        apply_xpbd_pins(mut w)
+        apply_xpbd_pins(mut w, pin_start.view_of(), sub, substeps)
 
         // Apply explicit restitution (e > 0) using fresh post-barycentric contact normals.
         for ci in 0..w.contacts.len() {
@@ -295,6 +304,7 @@ priv fn XpbdWorld.step_with_capture(
                 w.particles[i].vel = vector_clamp_len(p.vel, max_spd)
             }
         }
+        if !w.tet_plastic.is_empty() { apply_xpbd_tet_plasticity(mut w, h, mut sc) }
         for s in mut w.rod_segs {
             let tv = (s.twist - s.prev_twist) * inv_h
             s.twist_vel = if std.f32.is_finite(tv) { clamp_f32(tv, -200.0, 200.0) } else { 0.0 }
@@ -305,6 +315,7 @@ priv fn XpbdWorld.step_with_capture(
         }
     }
 
+    if cols_moved { colstep_xpbd_commit(mut w.prev_colliders, w.colliders) }
     if can_rest && solid_hits > 0 {
         w.damp_resting_cloth(dt, mut sc)
     }
@@ -312,6 +323,7 @@ priv fn XpbdWorld.step_with_capture(
     sc.comp = move comp
     sc.supported = move supported
     sc.v_pre = move v_pre
+    sc.pin_start = move pin_start
     w.scratch = move sc
     if w.step_count < std.u32.MAX { w.step_count += 1 }
     let step_tears = apply_xpbd_tearing(mut w)
@@ -485,8 +497,9 @@ priv fn XpbdWorld.damp_resting_cloth(mut w: XpbdWorld, dt: f32, mut sc: XpbdScra
     }
 }
 
-priv fn XpbdWorld.collect_stats(w: XpbdWorld, substeps: u32, solid_contacts: u32,
-                                self_contacts: u32, step_tears: u32) -> XpbdStats {
+priv fn XpbdWorld.collect_stats(
+    w: XpbdWorld, substeps: u32, solid_contacts: u32, self_contacts: u32, step_tears: u32,
+) -> XpbdStats {
     let max_speed: f32 = 0.0
     for i in 0..w.particles.len() {
         let s = w.particles[i].vel.length()
@@ -640,8 +653,8 @@ pub fn XpbdWorld.to_shutter_positions(w: XpbdWorld, body: XpbdBody, shutter_s: f
         if clamp_solids && p.inv_mass > 0.0 {
             for ci in 0..w.colliders.len() {
                 let c = w.colliders[ci]
-                let rot = c.rot.normalized()
-                let c_pos = c.pos.add(c.linear_vel.mul(dt))
+                let rot = c.rotation.normalized()
+                let c_pos = c.position.add(c.linear_vel.mul(dt))
                 let (d, n_local) = shape_signed_distance(c.shape, rot.inv_rotate(q.sub(c_pos)))
                 let pen = p.radius - d
                 if pen > 0.0 && std.f32.is_finite(pen) {

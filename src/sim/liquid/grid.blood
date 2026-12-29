@@ -192,13 +192,13 @@ priv fn liquid_p2g_apic(mut world: LiquidWorld, u_adv: [f32], v_adv: [f32], w_ad
     let use_apic = world.cfg.use_apic
     for pi in 0..world.parts.len() {
         let p = world.parts[pi]
-        let g = p.pos.sub(o).mul(inv_dx)
+        let g = p.position.sub(o).mul(inv_dx)
         let cx = if use_apic { p.c_x } else { zero }
         let cy = if use_apic { p.c_y } else { zero }
         let cz = if use_apic { p.c_z } else { zero }
-        scatter_apic_component(mut world.u, mut world.u_weight, nx + 1, ny, nz, v3(g.x, g.y - 0.5, g.z - 0.5), dx, p.mass, p.vel.x, cx)
-        scatter_apic_component(mut world.v, mut world.v_weight, nx, ny + 1, nz, v3(g.x - 0.5, g.y, g.z - 0.5), dx, p.mass, p.vel.y, cy)
-        scatter_apic_component(mut world.w, mut world.w_weight, nx, ny, nz + 1, v3(g.x - 0.5, g.y - 0.5, g.z), dx, p.mass, p.vel.z, cz)
+        scatter_apic_component(mut world.u, mut world.u_weight, nx + 1, ny, nz, v3(g.x, g.y - 0.5, g.z - 0.5), dx, p.mass, p.velocity.x, cx)
+        scatter_apic_component(mut world.v, mut world.v_weight, nx, ny + 1, nz, v3(g.x - 0.5, g.y, g.z - 0.5), dx, p.mass, p.velocity.y, cy)
+        scatter_apic_component(mut world.w, mut world.w_weight, nx, ny, nz + 1, v3(g.x - 0.5, g.y - 0.5, g.z), dx, p.mass, p.velocity.z, cz)
     }
 
     for i in 0..world.u.len() {
@@ -248,7 +248,7 @@ priv fn liquid_build_phi_liquid(mut world: LiquidWorld, mut sc: LiquidScratch, h
     for c in 0..n { world.phi_liquid[c] = far }
 
     for pi in 0..world.parts.len() {
-        let pos = world.parts[pi].pos
+        let pos = world.parts[pi].position
         let (cx, cy, cz) = liquid_clamp_cell(world, pos)
         let x0 = if cx > 0 { cx - 1 } else { 0 }
         let x1 = std.num.min<u64>(cx + 1, nx - 1)
@@ -328,10 +328,11 @@ priv fn liquid_build_phi_liquid(mut world: LiquidWorld, mut sc: LiquidScratch, h
             }
         }
     }
-    for sweep in 0..4 {
+    // Sweep all 8 octants (Zhao 2005) so every characteristic direction is visited.
+    for sweep in 0..8 {
         let rev_x = (sweep & 1) != 0
         let rev_y = (sweep & 2) != 0
-        let rev_z = sweep == 1 || sweep == 3
+        let rev_z = (sweep & 4) != 0
         for kk in 0..nz {
             let k = if rev_z { nz - 1 - kk } else { kk }
             for jj in 0..ny {
@@ -472,29 +473,29 @@ priv fn liquid_g2p_and_advect(mut world: LiquidWorld, dt: f32) {
 
     for pi in 0..n {
         let p = world.parts[pi]
-        let g = p.pos.sub(o).mul(inv_dx)
+        let g = p.position.sub(o).mul(inv_dx)
         let (ux, dux, cx) = gather_apic_component(world.u.view_of(), world.u_prev.view_of(), nx + 1, ny, nz, v3(g.x, g.y - 0.5, g.z - 0.5), inv_dx, want_d, want_c)
         let (vy, dvy, cy) = gather_apic_component(world.v.view_of(), world.v_prev.view_of(), nx, ny + 1, nz, v3(g.x - 0.5, g.y, g.z - 0.5), inv_dx, want_d, want_c)
         let (wz, dwz, cz) = gather_apic_component(world.w.view_of(), world.w_prev.view_of(), nx, ny, nz + 1, v3(g.x - 0.5, g.y - 0.5, g.z), inv_dx, want_d, want_c)
         let v_pic = v3(ux, vy, wz)
-        let vel = if want_d { v_pic.mul(1.0 - fb).add(p.vel.add(v3(dux, dvy, dwz)).mul(fb)) } else { v_pic }
+        let vel = if want_d { v_pic.mul(1.0 - fb).add(p.velocity.add(v3(dux, dvy, dwz)).mul(fb)) } else { v_pic }
 
         // Ralston's 3rd-order Runge-Kutta advection in the extrapolated MAC field.
-        let k1 = liquid_sample_velocity(world, p.pos)
-        let k2 = liquid_sample_velocity(world, p.pos.add(k1.mul(0.5 * dt)))
-        let k3 = liquid_sample_velocity(world, p.pos.add(k2.mul(0.75 * dt)))
-        let raw_pos = p.pos.add(k1.mul(2.0 / 9.0).add(k2.mul(3.0 / 9.0)).add(k3.mul(4.0 / 9.0)).mul(dt))
-        let (pos, nvel) = liquid_resolve_particle_collision(world, p.pos, raw_pos, vel)
+        let k1 = liquid_sample_velocity(world, p.position)
+        let k2 = liquid_sample_velocity(world, p.position.add(k1.mul(0.5 * dt)))
+        let k3 = liquid_sample_velocity(world, p.position.add(k2.mul(0.75 * dt)))
+        let raw_pos = p.position.add(k1.mul(2.0 / 9.0).add(k2.mul(3.0 / 9.0)).add(k3.mul(4.0 / 9.0)).mul(dt))
+        let (pos, nvel) = liquid_resolve_particle_collision(world, p.position, raw_pos, vel)
         if pos.x < o.x - pad || pos.x > hi.x + pad || pos.y < o.y - pad || pos.y > hi.y + pad || pos.z < o.z - pad || pos.z > hi.z + pad {
             any_dropped = true
         }
-        world.parts[pi] = ApicParticle { pos, vel: nvel, c_x: cx, c_y: cy, c_z: cz, mass: p.mass }
+        world.parts[pi] = ApicParticle { position: pos, velocity: nvel, c_x: cx, c_y: cy, c_z: cz, mass: p.mass }
     }
 
     if any_dropped {
         let write: u64 = 0
         for pi in 0..n {
-            let pos = world.parts[pi].pos
+            let pos = world.parts[pi].position
             if pos.x >= o.x - pad && pos.x <= hi.x + pad && pos.y >= o.y - pad && pos.y <= hi.y + pad && pos.z >= o.z - pad && pos.z <= hi.z + pad {
                 if write != pi { world.parts[write] = world.parts[pi] }
                 write += 1
@@ -507,16 +508,17 @@ priv fn liquid_g2p_and_advect(mut world: LiquidWorld, dt: f32) {
 priv fn liquid_estimate_max_speed(world: LiquidWorld) -> f32 {
     let m2: f32 = 0.0
     for pi in 0..world.parts.len() {
-        let v = world.parts[pi].vel
+        let v = world.parts[pi].velocity
         let s2 = v.dot(v)
         if s2 > m2 && std.f32.is_finite(s2) { m2 = s2 }
     }
+    let best = std.f32.sqrt(m2)
     for ci in 0..world.colliders.len() {
-        let v = world.colliders[ci].linear_vel
-        let s2 = v.dot(v)
-        if s2 > m2 && std.f32.is_finite(s2) { m2 = s2 }
+        let c = world.colliders[ci]
+        let cs = colstep_liquid_surface_speed(c.shape, c.linear_vel, c.angular_vel).to_f32()
+        if cs > best && std.f32.is_finite(cs) { best = cs }
     }
-    std.f32.sqrt(m2)
+    best
 }
 
 /// Advance the liquid by `dt` seconds using deterministic CFL-adaptive substeps.
@@ -534,17 +536,42 @@ pub fn LiquidWorld.step(mut world: LiquidWorld, dt: f32) -> LiquidStats {
     }
 
     let dx = world.dx
-    let g_mag = world.cfg.gravity.length()
-    let v_est = liquid_estimate_max_speed(world) + std.f32.sqrt(2.0 * g_mag * dx)
-    let dt_cfl = if v_est > 1.0e-6 { world.cfg.cfl * dx / v_est } else { dt }
-    let sub_n = std.num.clamp<u32>(std.f32.ceil(dt / std.num.max<f32>(dt_cfl, 1.0e-6)).to_u32(), 1, world.cfg.max_substeps)
+    let dt64 = dt.to_f64()
+    let dx64 = dx.to_f64()
+    let max_v = liquid_estimate_max_speed(world).to_f64()
+    let has_prev = world.prev_colliders.len() == world.colliders.len()
+    for ci in 0..world.colliders.len() {
+        let c = world.colliders[ci]
+        let cs = colstep_liquid_surface_speed(c.shape, c.linear_vel, c.angular_vel)
+        if cs > max_v { max_v = cs }
+        if has_prev {
+            let p = world.prev_colliders[ci]
+            let sw = colstep_liquid_sweep_speed(p.shape, p.position, p.rotation, c.shape, c.position, c.rotation, dt64)
+            if sw > max_v { max_v = sw }
+        }
+    }
+    let g_mag = world.cfg.gravity.length().to_f64()
+    let g_term = if std.f64.is_finite(g_mag) && g_mag > 0.0 { std.f64.sqrt(2.0 * g_mag * dx64) } else { 0.0 }
+    let v_est = max_v + g_term
+    let dt_cfl = if v_est > 1.0e-6 { world.cfg.cfl.to_f64() * dx64 / v_est } else { dt64 }
+    let raw_sub = std.f64.ceil(dt64 / std.f64.max(dt_cfl, 1.0e-6))
+    let max_sub = std.num.max<u32>(world.cfg.max_substeps, 1u32)
+    let sub_n = if !std.f64.is_finite(raw_sub) || raw_sub >= max_sub.to_f64() {
+        max_sub
+    } else if raw_sub <= 1.0 {
+        1u32
+    } else {
+        raw_sub.to_u32()
+    }
     let sub_dt = dt / sub_n.to_f32()
 
     let stats = LiquidStats { substeps: sub_n }
     let use_nb = world.cfg.narrow_band_cells > 0.0
     let nx = world.nx; let ny = world.ny; let nz = world.nz
 
-    for _s in 0..sub_n.to_u64() {
+    let cols_moved = colstep_liquid_begin(world.prev_colliders, world.colliders, mut world.target_colliders)
+    for s in 0..sub_n.to_u64() {
+        if cols_moved && sub_n > 1u32 { colstep_liquid_apply(world.prev_colliders, world.target_colliders, mut world.colliders, s, sub_n.to_u64()) }
         liquid_update_solids(mut world)
         let has_adv = use_nb && world.has_grid_state
         let sc = std.mem.replace(mut world.scratch, LiquidScratch {})
@@ -590,6 +617,7 @@ pub fn LiquidWorld.step(mut world: LiquidWorld, dt: f32) -> LiquidStats {
         world.has_grid_state = true
         world.time += sub_dt
     }
+    if cols_moved { colstep_liquid_commit(mut world.prev_colliders, world.colliders) }
 
     let cell_vol = dx * dx * dx
     let vol: f64 = 0.0

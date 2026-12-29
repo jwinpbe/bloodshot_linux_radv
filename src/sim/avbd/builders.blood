@@ -16,7 +16,10 @@ pub fn AvbdWorld.push_cloth(mut w: AvbdWorld, spec: AvbdClothSpec) -> XpbdBody {
     let body = match spec.shape {
         .Grid { spec: gs } => {
             let (mesh, diag_edges) = AvbdWorld.build_grid_mesh(gs)
-            w.insert_cloth_mesh(mesh, gs.vel, spec, diag_edges)
+            w.insert_cloth_mesh(mesh, gs.velocity, spec, diag_edges)
+        }
+        .Isotropic { spec: gs } => {
+            w.insert_cloth_mesh(isotropic_cloth_mesh(gs), gs.velocity, spec, Set.new<u64>())
         }
         .Mesh { mesh, vel } => {
             w.insert_cloth_mesh(mesh, vel, spec, Set.new<u64>())
@@ -26,6 +29,7 @@ pub fn AvbdWorld.push_cloth(mut w: AvbdWorld, spec: AvbdClothSpec) -> XpbdBody {
         w.apply_hem(body, hem)
     }
     rebuild_avbd_topology(mut w)
+    if !w.mesh_colliders.is_empty() { avbdmc_reserve_scratch(mut w) }
     body
 }
 
@@ -35,7 +39,7 @@ priv fn AvbdWorld.build_grid_mesh(spec: ClothGridSpec) -> (Mesh3D, Set<u64>) {
     let width = std.num.max<f32>(spec.width, 1.0e-4)
     let depth = std.num.max<f32>(spec.depth, 1.0e-4)
     let stride = cols + 1
-    let rot = spec.rot.normalized()
+    let rot = spec.rotation.normalized()
     let up = rot.rotate(v3(0.0, 1.0, 0.0))
     let mesh = Mesh3D {}
     for iz in 0..=rows {
@@ -136,6 +140,7 @@ priv fn AvbdWorld.insert_cloth_mesh(
     }
 
     let nc = w.colliders.len()
+    let nm = w.mesh_colliders.len()
     for i in 0..nv {
         let p = if vector_finite(mesh.positions[i]) { f64vec_from_v3(mesh.positions[i]) } else { f64vec_zero() }
         let uvi = if i < mesh.uvs.len() { mesh.uvs[i] } else { UV3D { u: 0.0, v: 0.0 } }
@@ -144,6 +149,7 @@ priv fn AvbdWorld.insert_cloth_mesh(
         w.uv.push(uvi); w.mass.push(m); w.rest_mass.push(m)
         w.radius.push(rad); w.friction.push(fric); w.vert_body.push(body_id)
         for _ in 0..nc { w.solid_duals.push(empty_solid_dual()) }
+        for _ in 0..nm { w.mesh_duals.push(empty_solid_dual()) }
     }
 
     let k_init_u = std.f64.min(c11, AVBD_K_MIN)
@@ -190,12 +196,14 @@ priv fn AvbdWorld.insert_cloth_mesh(
         }
     }
 
+    let gravity_mag = f64vec_len(f64vec_from_v3(w.cfg.gravity))
     w.membranes.push(AvbdMembrane {
         c11, c22, c12, shear_g,
         shear_lock_rad: lock_rad, shear_lock_k: lock_k,
         comp_ratio: comp_r,
         stretch_damp: std.f64.max(mat.stretch_damping.to_f64(), 0.0),
     })
+    w.crimps.push(build_avbd_crimp(spec, c11, c22, bend_c, density, gravity_mag))
     w.bodies.push(AvbdBodyMeta {
         first_vertex: first_v, vertex_count: nv.to_u32(),
         shear_damp: std.f64.max(mat.shear_damping.to_f64(), 0.0),

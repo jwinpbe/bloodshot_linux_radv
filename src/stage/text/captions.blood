@@ -184,9 +184,15 @@ priv fn push_caption_timestamp(mut out: str, total_ms: u64, sep: str) {
     push_padded_three(mut out, millis)
 }
 
-priv fn sanitize_caption_arrows(text: str, vtt: bool) -> str {
-    // Neither replacement can form a new `-->`, even from `---->`.
-    if vtt { text.replace("-->", "--&gt;") } else { text.replace("-->", "-- >") }
+priv fn escape_caption_text(text: str, vtt: bool) -> str {
+    if vtt {
+        // Escape `&` first so entity replacements are never double-escaped; escaping `>`
+        // also neutralizes `-->` and `---->` inside cue payloads.
+        text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    } else {
+        // Cannot form a new `-->`, even from `---->`.
+        text.replace("-->", "-- >")
+    }
 }
 
 priv fn normalize_caption_newlines(text: str) -> str {
@@ -221,7 +227,7 @@ priv fn CaptionCue.rounded_span_ms(cue: CaptionCue) -> Option<(u64, u64)> {
 
 priv fn CaptionCue.sanitize_body(raw: str, vtt: bool) -> str {
     let norm = normalize_caption_newlines(raw)
-    let safe = sanitize_caption_arrows(norm, vtt)
+    let safe = escape_caption_text(norm, vtt)
     let lines = safe.split("\n")
     let out = ""
     let wrote = false
@@ -245,7 +251,7 @@ priv fn CaptionCue.plain_body(cue: CaptionCue, vtt: bool) -> str {
         let tok = collapse_caption_whitespace(cue.words[i].text)
         if tok.is_empty() { continue }
         if wrote { out.push(" ") }
-        out.push(sanitize_caption_arrows(tok, vtt))
+        out.push(escape_caption_text(tok, vtt))
         wrote = true
     }
     out
@@ -267,7 +273,7 @@ priv fn CaptionCue.vtt_timed_body(cue: CaptionCue, start_ms: u64, end_ms: u64) -
             out.push(">")
             prev_ms = w_ms
         }
-        out.push(sanitize_caption_arrows(tok, true))
+        out.push(escape_caption_text(tok, true))
         wrote = true
     }
     if wrote { out } else { CaptionCue.sanitize_body(cue.text, true) }
@@ -300,7 +306,7 @@ pub fn format_srt(cues: [CaptionCue]) -> str {
 
 /// Formats `cues` as deterministic UTF-8 WebVTT (`.vtt`) text with `HH:MM:SS.mmm` timestamps.
 /// When `word_timing` is `true`, cues with `words` emit monotonic inline `<HH:MM:SS.mmm>` tags
-/// strictly inside the cue's rounded `(start, end)` span.
+/// strictly inside the cue's rounded `(start, end)` span. Cue text escapes `&`, `<`, and `>`.
 pub fn format_vtt(cues: [CaptionCue], word_timing: bool = false) -> str {
     let out = "WEBVTT\n"
     for i in 0..cues.len {
@@ -515,7 +521,7 @@ priv fn draw_caption_mark(
             let uy = caption_coord(stage, y + lh + offset_pt)
             let ux = caption_coord(stage, x)
             let fill = with_alpha(style.active_color, style.active_color.a * alpha)
-            let _ = draw_panel_spec(mut v, "u${idx}", ui.Rect.new(ux, uy, w, thickness_pt), PanelSpec {
+            let _ = draw_panel(mut v, "u${idx}", ui.Rect.new(ux, uy, w, thickness_pt), PanelSpec {
                 radius: thickness_pt * 0.5
                 fill
             })
@@ -526,7 +532,7 @@ priv fn draw_caption_mark(
             let tx = caption_coord(stage, x - tpx)
             let tw = (x + w + tpx) - tx
             let tinted = with_alpha(fill, fill.a * alpha)
-            let _ = draw_panel_spec(mut v, "h${idx}", ui.Rect.new(tx, caption_coord(stage, y), tw, lh), PanelSpec {
+            let _ = draw_panel(mut v, "h${idx}", ui.Rect.new(tx, caption_coord(stage, y), tw, lh), PanelSpec {
                 radius: trad
                 fill: tinted
             })
@@ -571,7 +577,7 @@ priv fn draw_caption_words(
                 let is_winner = act.word_index == .Some(tok.word_idx)
                 let (ink, weight) = cue.words[tok.word_idx].blend_at(t_ns, is_winner, style)
                 draw_caption_mark(mut v, stage, ti, at_x, line_y, tok.width, lh, style, weight * item_alpha)
-                draw_text_spec(mut v, mut stage, "w${ti}", tok.text, TextSpec {
+                draw_text(mut v, mut stage, "w${ti}", tok.text, TextSpec {
                     x: at_x
                     y: line_y
                     size_pt: style.size_pt
@@ -616,7 +622,7 @@ priv fn draw_caption_plain(
             let line = lines[li]
             let lx = style.align.left(line.width)
             let ly = style.y_pt + li.to_f32() * pitch
-            draw_text_spec(mut v, mut stage, "l${li}", line.text, TextSpec {
+            draw_text(mut v, mut stage, "l${li}", line.text, TextSpec {
                 x: lx
                 y: ly
                 size_pt: style.size_pt
@@ -631,7 +637,7 @@ priv fn draw_caption_plain(
 /// Draws the active caption cue at `t_ns` onto `v` and `stage` as a pure function of `t_ns`.
 ///
 /// Wraps words within `style.max_w_pt`, smoothly shifts spoken/active/upcoming word ink, and
-/// emits auto-fitted `draw_text_spec` runs so `verify` sees zero `text_overflow`. When
+/// emits auto-fitted `draw_text` runs so `verify` sees zero `text_overflow`. When
 /// `style.surface` is set outside an open pre-comp layer, the plate and words are wrapped in one
 /// layer so the surface sits beneath the text and fades with it as a single object.
 pub fn draw_captions(

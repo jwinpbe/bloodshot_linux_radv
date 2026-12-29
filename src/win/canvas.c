@@ -272,8 +272,11 @@ uint64_t bloodshot_canvas_4x_open(uint32_t w, uint32_t h) {
   frame.ready = frame.finished = false;
   return ++generation;
 }
+extern void bs_video_bind_invalidate_slot(bool, uint64_t, uint32_t);
+extern void bs_video_bind_invalidate_high(uint64_t);
 void bloodshot_canvas_4x_close(uint64_t id) {
   if (high && id == generation) {
+    bs_video_bind_invalidate_high(id);
     ui_gpu_destroy(high);
     high = NULL;
   }
@@ -287,10 +290,12 @@ uint64_t bloodshot_canvas_4x_font(uint64_t id, uint32_t slot,
 uint64_t bloodshot_canvas_4x_image(uint64_t id, uint32_t slot,
                                    const uint8_t *rgba, uint64_t len,
                                    uint32_t w, uint32_t h) {
-  if (slot & UI_IMAGE_EXTERNAL)
+  if (slot & UI_IMAGE_EXTERNAL) {
+    bs_video_bind_invalidate_slot(true, id, slot & ~UI_IMAGE_EXTERNAL);
     return high && id == generation && w <= UINT32_MAX / 4u &&
            ui_gpu_upload_external_pixels(high, slot & ~UI_IMAGE_EXTERNAL, rgba,
                                          len, w, h, w * 4u, 0);
+  }
   return high && id == generation &&
          ui_gpu_upload_image(high, slot, rgba, len, w, h);
 }
@@ -303,11 +308,21 @@ uint64_t bloodshot_canvas_4x_png(uint64_t id, const uint8_t *path,
   memcpy(name, path, n);
   name[n] = 0;
   // The D3D12 target does not hold the wgpu post passes; save the resolved
-  // texture only when a 4x post pass has finished. An unarmed target still
-  // saves raw through the UI renderer.
+  // texture only when a 4x post pass has finished. For an unarmed target, read
+  // back tight premultiplied BGRA8 and encode via win_png so translucent pixels
+  // are unpremultiplied in linear light (ui_gpu_save_png only swizzles BGRA).
   if (frame.high && frame.finished)
     return win_save_png(name);
-  return ui_gpu_save_png(high, name) ? 1 : 0;
+  uint64_t dims = ui_gpu_read_pixels(high, NULL, 0);
+  uint32_t w = (uint32_t)(dims >> 32), h = (uint32_t)(dims & 0xFFFFFFFFu);
+  if (!w || !h || (uint64_t)w * h > (uint64_t)SIZE_MAX / 4u)
+    return 0;
+  uint64_t total = 4ull * w * h;
+  uint8_t *px = malloc((size_t)total);
+  bool ok = px && ui_gpu_read_pixels(high, px, total) == total &&
+            win_png(name, px, w, h);
+  free(px);
+  return ok ? 1 : 0;
 }
 void bloodshot_canvas_4x_flush(uint64_t id, const QuadInst *quads,
                                uint64_t nq, const void *tris, uint64_t nt,

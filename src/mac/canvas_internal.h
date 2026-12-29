@@ -51,6 +51,7 @@ enum {
 
 // Draw in UI order on a fresh, transparent target. Geometry is borrowed only until return.
 struct QuadInst;
+struct ImageInst;
 struct TriInst;
 enum { BS_UI_OVERLAY = 4 }; // ui.QUAD_OVERLAY, also used by triangles
 bool bs_batch_raster(id<MTLCommandBuffer> cb, id<MTLTexture> target,
@@ -229,17 +230,38 @@ typedef struct {
 // Where a finished frame goes: planes over the encoder's own memory, in the layout it takes.
 typedef struct {
     id<MTLTexture> dst, chroma;    // chroma only for a two-plane layout
+    id<MTLTexture> signal;         // interleaved R16Unorm RGB48LE target for BS_OUT_RGB48
     id<MTLBuffer> yuv_buf;         // tightly packed planar YUV420P for the FFmpeg pipe
     uint32_t yuv_w, yuv_h, yuv_frame;
     BsOutput output;
     bool straight_alpha;
 } BsAvTarget;
 
+// Per-frame staged Scene3D input digests (SHA-256) captured under bs_cv_mu before
+// canvas_encode runs. Cleared by canvas_begin and each Scene3D upload.
+typedef struct {
+    bool ready, was_viewer, has_history;
+    bool has_reveal, has_spheres, has_mat_ext, has_mediums;
+    uint64_t bank_gen, groom_gen, maps_gen;
+    uint8_t scene[32], reveal[32], spheres[32], mat_ext[32], mediums[32];
+} BsScene3DInput;
+
+// 1-entry hold-cache tag for BsCanvas.exposure.plate (no extra GPU allocation).
+// Valid only while exposure.plate holds the exact completed output of the last
+// eligible bs_trace_render call on this canvas.
+typedef struct {
+    bool valid;
+    uint32_t width, height;
+    uint64_t format, bpr, device_ptr, device_reg;
+    uint8_t key[32];
+} BsScene3DCache;
+
 typedef struct {
     // The frame, from canvas_begin and canvas_arm_base.
     BsAvTarget av;                 // av.dst nil: the frame stays on the canvas
     uint64_t av_handle;
     bool deep;                     // the picture so far is `film`, not `frame`
+    bool deep_active;              // true only between canvas_begin(deep) and end_frame
     bool blur_on;
     float blur_weight;
     uint32_t blur_flags;           // BS_BLUR_*
@@ -267,6 +289,8 @@ typedef struct {
     BsLayerMesh mesh;
     // Size-keyed textures, kept across frames.
     BsTrace trace;
+    BsScene3DInput trace_input;
+    BsScene3DCache trace_cache;
     BsCards cards;
     uint64_t exr_handle, exr_picture;
     float exr_gain;
@@ -312,8 +336,20 @@ bool bs_isolation_select(BsCanvas *cv, uint32_t group, id<MTLCommandBuffer> cb, 
 bool bs_film_prepare(BsCanvas *cv, char *err, size_t cap);
 bool bs_film_load(BsCanvas *cv, id<MTLCommandBuffer> cb, id<MTLTexture> src, char *err, size_t cap);
 bool bs_film_layer(BsCanvas *cv, id<MTLCommandBuffer> cb, id<MTLTexture> src, char *err, size_t cap);
-bool bs_film_tails(BsCanvas *cv, id<MTLCommandBuffer> cb, char *err, size_t cap);
+bool bs_film_tails(BsCanvas *cv, id<MTLCommandBuffer> cb, id<MTLTexture> hud, char *err, size_t cap);
 id<MTLTexture> bs_film_finished(const BsCanvas *cv);
+enum { BS_FILM_VIDEO_PREMUL = 1u, BS_FILM_VIDEO_LINEAR = 2u, BS_FILM_VIDEO_ALPHA = 4u, BS_FILM_VIDEO_BT709 = 8u };
+bool bs_canvas_deep_active(void);
+void bs_film_video_clear_bound(void);
+void bs_film_video_set_bound(uint32_t slot, id<MTLTexture> tex);
+id<MTLTexture> bs_film_video_bound_tex(uint32_t slot);
+// When `ring` is non-NULL (caller holds the reader lock), reuses an exclusively owned, unbound
+// matching slot or stores a fresh texture in `ring`, advancing `*ring_next` past the chosen slot.
+id<MTLTexture> bs_film_video_linearize(CVPixelBufferRef pixels, uint32_t flags,
+                                       id<MTLTexture> __strong *ring, uint32_t ring_len,
+                                       uint32_t *ring_next, char *err, size_t cap);
+bool bs_film_sample_plate(const BsCanvas *cv, id<MTLCommandBuffer> cb, id<MTLTexture> src,
+                          id<MTLTexture> dst, const struct ImageInst *image, char *err, size_t cap);
 void bs_exr_plate_clear_bound(void);
 id<MTLTexture> bs_exr_plate_bound_tex(uint32_t slot);
 bool bs_exr_plate_expose(id<MTLCommandBuffer> cb, BsExposure *e, uint64_t handle, uint64_t picture,
@@ -368,6 +404,8 @@ typedef struct {
     float params[BS_LP_COUNT];
 } BsLensCache;
 
+// Encodes `MacroLens` onto `cb`, writing sRGB BGRA8 texels into `dst_unorm` (or unquantized,
+// unclamped linear RGBA when `dst_unorm` is RGBA16Float/RGBA32Float, for the float canvas).
 bool bs_lens_encode_tex(
     id<MTLCommandBuffer> cb,
     id<MTLTexture> src_srgb,
@@ -477,6 +515,11 @@ typedef struct {
     uint32_t cinema_seed;
 } BsCanvasBaseSpec;
 
+void bs_cv_scene3d_cache_invalidate(BsCanvas *cv);
+bool bs_cv_scene3d_cache_key(const BsCanvas *cv, bool has_backdrop, bool mutates_plate,
+                             uint32_t w, uint32_t h, uint8_t out_key[32]);
+bool bs_cv_scene3d_cache_hit(const BsCanvas *cv, const uint8_t key[32], uint32_t w, uint32_t h);
+void bs_cv_scene3d_cache_store(BsCanvas *cv, const uint8_t key[32], uint32_t w, uint32_t h);
 bool bs_cv_encode_flush(id<MTLCommandBuffer> cb, uint32_t mode, id<MTLTexture> src);
 bool bs_cv_encode_tails(id<MTLCommandBuffer> cb, id<MTLTexture> base, id<MTLTexture> hud);
 bool bs_cv_verify_linear_receipt(const BsDualTex *t, uint32_t w, uint32_t h);
@@ -487,12 +530,15 @@ void bs_canvas_post_pass(void *ctx, void *mtl_device, void *mtl_cmd_buf, void *m
 
 id<MTLCommandBuffer> bs_cv_take_batch_locked(void);
 bool bs_cv_submit_locked(void);
+bool bs_cv_try_empty_scene3d_base_locked(void);
+bool bs_cv_try_deep_video_sync_locked(const struct QuadInst *quads, uint64_t nq, const struct ImageInst *image);
 void bs_cv_discard_locked(void);
 void bs_cv_reset_replay(bool release);
 void bs_cv_replay_owner(uint64_t host, uint32_t width, uint32_t height, uint32_t tails);
 
 // The native 4x renderer has its own handle table, independent of WindowShell.
 bool bs_canvas_4x_bind_video(uint64_t handle, uint64_t slot, CVPixelBufferRef pixels, uint32_t flags);
+bool bs_canvas_4x_bind_texture(uint64_t handle, uint64_t slot, id<MTLTexture> tex, uint32_t flags);
 
 // Stages a fresh IOSurface-backed pixel buffer from `av_handle`'s pool as the next frame and
 // yields its planes as writable textures, so the canvas renders into VideoToolbox memory. False,

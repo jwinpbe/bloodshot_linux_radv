@@ -54,7 +54,7 @@
                         float3 reflW=weight*cover*(r_slab*transmittance(cam,start,toward,cam.air.w,airKey+1));
                         float smoke=1.f;
 #if !BS_SURFACE_ONLY
-                        if (has_thermal && !is_null_texture(hot)) smoke=thermal_shadow_all(bank,hot,cam,start,toward,INFINITY,time,vars.y);
+                        if (has_thermal && !is_null_texture(hot)) smoke=thermal_shadow_all(bank,hot,cam,start,toward,INFINITY,time,vars.y,aether.excl,uint(aether.gndRad.w),aether.sunRad.w>0.5f,aether.ext.look1.w);
 #endif
                         float3 flux=eval_mirror_sky(bank,objects,cam,env,cdf,toward,skipPhotonLamp,write_light_groups ? reflW*smoke : float3(0),lg);
 #if !BS_SURFACE_ONLY
@@ -77,7 +77,7 @@
                             float tr=transmittance(cam,start,toward,reach,airKey+1);
 #if !BS_SURFACE_ONLY
                             if (has_thermal && !is_null_texture(hot))
-                                tr*=thermal_shadow_all(bank,hot,cam,start,toward,reach,time,vars.y);
+                                tr*=thermal_shadow_all(bank,hot,cam,start,toward,reach,time,vars.y,aether.excl,uint(aether.gndRad.w),aether.sunRad.w>0.5f,aether.ext.look1.w);
 #endif
                             float3 mirror=weight*cover*(r_slab*tr)*flux;
                             if (!surfDepth && protect) glint+=mirror;
@@ -244,7 +244,7 @@
                         float3 reflW=weight*cover*(rho*transmittance(cam,start,toward,cam.air.w,airKey+1));
                         float smoke=1.f;
 #if !BS_SURFACE_ONLY
-                        if (has_thermal && !is_null_texture(hot)) smoke=thermal_shadow_all(bank,hot,cam,start,toward,INFINITY,time,vars.y);
+                        if (has_thermal && !is_null_texture(hot)) smoke=thermal_shadow_all(bank,hot,cam,start,toward,INFINITY,time,vars.y,aether.excl,uint(aether.gndRad.w),aether.sunRad.w>0.5f,aether.ext.look1.w);
 #endif
                         float3 flux=eval_mirror_sky(bank,objects,cam,env,cdf,toward,skipPhotonLamp,write_light_groups ? reflW*smoke : float3(0),lg);
 #if !BS_SURFACE_ONLY
@@ -268,7 +268,7 @@
                             float tr=transmittance(cam,start,toward,reach,airKey+1);
 #if !BS_SURFACE_ONLY
                             if (has_thermal && !is_null_texture(hot))
-                                tr*=thermal_shadow_all(bank,hot,cam,start,toward,reach,time,vars.y);
+                                tr*=thermal_shadow_all(bank,hot,cam,start,toward,reach,time,vars.y,aether.excl,uint(aether.gndRad.w),aether.sunRad.w>0.5f,aether.ext.look1.w);
 #endif
                             float3 mirror=weight*cover*(rho*tr)*flux;
                             if (!surfDepth && protect) glint+=mirror;
@@ -373,7 +373,10 @@
             guide.diffuse=m.kd;
             float nv=saturate(dot(v,n));
             float3 F=mix(m.f0,float3(1),m.tail*pow5(1-nv));
-            guide.specular=m.coat>0 ? mix(F,coat_fresnel(nv,o)+(1-coat_fresnel(nv,o))*F,m.coat) : F;
+            if (m.coat>0) {
+                float3 cf=has_mat_ext ? coat_fresnel_ext(nv,o,m.coat,m.coatParam.w,m.filmNm) : coat_fresnel(nv,o);
+                guide.specular=mix(F,cf+(1-cf)*F,m.coat);
+            } else guide.specular=F;
         }
         float3 origin=is_fiber(m) ? pos : ray_origin(pos,surf.geometric);
         if (has_local_light && localLight.x>0 && !surfDepth && primary && !is_fiber(m) && any(m.kd>0)) {
@@ -383,21 +386,13 @@
             float3 d=axis*disk.x+cross(n0,axis)*disk.y+n0*sqrt(1-u.y);
             if (occluded(scene,origin,d,localLight.x,time)) m.kd*=1-localLight.y;
         }
-        if (has_subsurface && (o.closeZ.w>0 || any(o.media.xyz>0)) && surf.entering &&
+        if (has_subsurface && (o.closeZ.w>0 || any(o.media.xyz>0)) && surf.entering && surf.metallic<1.f &&
             surf.tissue.x>uniform01(randomKey^0xdd9d2471u)) {
             // Condition both NEE and BSDF sampling on the same event. The
             // original hit still owns the guide, all gloss and all pigment.
-            float spec=(peak(m.f0)>0 || m.coat>0) ? clamp(m.ps+m.pc,.25f,.6f) : 0.f;
+            float spec=tissue_surface_prob(m);
             if (vars.w<spec) {
-                m.kd=0;
-                float gsum=m.ps+m.pc;
-                if (gsum>0) {
-                    m.ps/=gsum;
-                    m.pc/=gsum;
-                } else {
-                    m.ps=1;
-                    m.pc=0;
-                }
+                tissue_keep_surface(m);
                 weight/=spec;
             } else {
                 float3 gain;
@@ -407,8 +402,11 @@
                 if (o.lamp.z<=-1.f) {
                     if (all(gain==0.f)) break;
                     // Random-walk SSS already includes mapped pigment via single-scattering albedo.
-                    m.kd=float3(surf.ao);
+                    m.kd=float3(surf.ao*(1.f-surf.metallic));
                     m.diffuseRough=0.f;
+                }
+                if (has_fuzz && m.fuzzWeight>0.f) {
+                    gain*=1.f-m.fuzzWeight*m.fuzzLtc.z;
                     m.fuzzWeight=0.f;
                     m.pf=0.f;
                 }
@@ -454,7 +452,7 @@
 #if !BS_SURFACE_ONLY
             if ((has_thermal && !is_null_texture(hot)) || (has_cryo && cold.lo.w>0)) {
                 float3 toSun=normalize(-objects[uint(cam.tuning.w)-1].z.xyz);
-                if (has_thermal && !is_null_texture(hot)) smoke=thermal_shadow_all(bank,hot,cam,origin,toSun,1e5f,time,uniform01(airKey.x));
+                if (has_thermal && !is_null_texture(hot)) smoke=thermal_shadow_all(bank,hot,cam,origin,toSun,1e5f,time,uniform01(airKey.x),aether.excl,uint(aether.gndRad.w),aether.sunRad.w>0.5f,aether.ext.look1.w);
                 if (has_cryo) smoke*=exp(-cryo_tau(cold,origin,toSun,1e5f));
             }
 #endif
@@ -482,7 +480,7 @@
                 direct_light(scene,objects,bank,cam,env,cdf,origin,v,m,vars.xyz,last,time,
                              pixel,hash32(salt+s*2039u),airKey+3,reuse ? (aired+hit.distance) : 0.f,samples,guides,directGroup
 #if !BS_SURFACE_ONLY
-                             ,hot,cold
+                             ,hot,cold,aether.excl,uint(aether.gndRad.w),aether.sunRad.w>0.5f,aether.ext.look1.w
 #endif
                              );
             if (subject) {
@@ -502,18 +500,8 @@
                 uint nEmit = pt->header.y;
                 if (nEmit > 0u && bank.plumeEmbers) {
                     float3 z=nested(net.c,salt+0x46d2fu,s).xyz;
-                    uint want = min(uint(z.x * float(nEmit)), nEmit - 1u);
-                    z.x = fract(z.x * float(nEmit));
-                    uint seen = 0u, pick = 0u;
-                    for (uint pi = 0u; pi < pc; ++pi) {
-                        if ((pt->slot[pi].meta.x & kPlumeFlagEmbers) == 0u) continue;
-                        if (seen == want) { pick = pi; break; }
-                        seen++;
-                    }
-                    device const CoalLight *pe = reinterpret_cast<device const CoalLight *>(bank.plumeEmbers) + pt->slot[pick].meta.y;
-                    uint fStrata = ((uint(pt->slot[pick].mode.y) & 2048u) != 0u && !surfDepth) ? 4u : 1u;
-                    Response f=fire_incident(scene,objects,bank,cam,bank.plumeTex[pick*kPlumeTexPerSlot],cold,pe,origin,v,m,z,time,airKey+43,last,fStrata);
-                    float scale = float(nEmit) * (1 - water);
+                    Response f=fire_incident_multi(scene,objects,bank,cam,pt,pc,cold,origin,v,m,z,time,airKey+43,last,!surfDepth,aether.excl,uint(aether.gndRad.w));
+                    float scale = 1 - water;
                     if (!surfDepth) {
                         result.diffuse+=weight*f.diffuse*scale;
                         result.glossy+=weight*f.gloss*scale;
@@ -522,15 +510,19 @@
                 }
             } else if (!((uint(aether.mode.y) & 32u) != 0u && aether.mode.x > 0.5f && int(aether.mode.x + 0.5f) != 2 &&
                          int(aether.mode.x + 0.5f) != 5)) {
-                float3 z=nested(net.c,salt+0x46d2fu,s).xyz;
                 uint fFlags = uint(aether.mode.y);
-                uint fStrata = (fFlags & 64u) != 0u ? 8u : (((fFlags & 2048u) != 0u && !surfDepth) ? 4u : 1u);
-                Response f=fire_incident(scene,objects,bank,cam,hot,cold,embers,origin,v,m,z,time,airKey+43,last,fStrata);
-                if (!surfDepth) {
-                    result.diffuse+=weight*f.diffuse*(1-water);
-                    result.glossy+=weight*f.gloss*(1-water);
-                } else add_light(result,weight*(1-water)*(f.diffuse+f.gloss),diffuse_part);
-                lg_add(lg,0u,weight*(1-water)*(f.diffuse+f.gloss));
+                float lScale = ((fFlags & 32u) == 0u) ? aether.ext.look4.y : 1.f;
+                if (lScale > 0.f) {
+                    float3 z=nested(net.c,salt+0x46d2fu,s).xyz;
+                    uint fStrata = (fFlags & 64u) != 0u ? 8u : (((fFlags & 2048u) != 0u && !surfDepth) ? 4u : 1u);
+                    Response f=fire_incident(scene,objects,bank,cam,hot,cold,embers,origin,v,m,z,time,airKey+43,last,fStrata,aether.excl,uint(aether.gndRad.w),aether.sunRad.w>0.5f,aether.ext.look1.w);
+                    if (lScale != 1.f) { f.diffuse *= lScale; f.gloss *= lScale; }
+                    if (!surfDepth) {
+                        result.diffuse+=weight*f.diffuse*(1-water);
+                        result.glossy+=weight*f.gloss*(1-water);
+                    } else add_light(result,weight*(1-water)*(f.diffuse+f.gloss),diffuse_part);
+                    lg_add(lg,0u,weight*(1-water)*(f.diffuse+f.gloss));
+                }
             }
         }
 #endif

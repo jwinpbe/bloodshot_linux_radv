@@ -227,8 +227,11 @@ uint64_t bloodshot_canvas_4x_open(uint32_t w, uint32_t h) {
   high = ui_gpu_create(NULL, w, h, 4);
   return high ? ++generation : 0;
 }
+extern void bs_video_bind_invalidate_slot(bool, uint64_t, uint32_t);
+extern void bs_video_bind_invalidate_high(uint64_t);
 void bloodshot_canvas_4x_close(uint64_t id) {
   if (high && id == generation) {
+    bs_video_bind_invalidate_high(id);
     ui_gpu_destroy(high);
     high = NULL;
   }
@@ -242,6 +245,8 @@ uint64_t bloodshot_canvas_4x_font(uint64_t id, uint32_t slot,
 uint64_t bloodshot_canvas_4x_image(uint64_t id, uint32_t slot,
                                       const uint8_t *rgba, uint64_t len,
                                       uint32_t w, uint32_t h) {
+  if (slot & UI_IMAGE_EXTERNAL)
+    bs_video_bind_invalidate_slot(true, id, slot & ~UI_IMAGE_EXTERNAL);
   return high && id == generation &&
          ui_gpu_upload_image(high, slot, rgba, len, w, h);
 }
@@ -606,25 +611,16 @@ uint64_t bloodshot_pathtrace_linear(
     const float *p, uint64_t np, uint32_t w, uint32_t h, float *out, uint64_t len) {
   return bloodshot_pathtrace_control(v,nv,i,ni,s,ns,maps,nm,p,np,w,h,0,out,len);
 }
-static const char *reveal_refusal(const float *p, uint64_t n) {
-  if (n == 0u) return NULL;
-  if (!p || n != 20u) return "Scene3D pass reveal expects 0 or 20 floats";
-  return "Trace3D.pass_reveal requires MetalRT on macOS";
-}
-uint64_t bloodshot_canvas_pass_reveal(const float *p, uint64_t n) {
-  const char *no = reveal_refusal(p, n);
-  if (!no) return 1;
-  frame.film.traced = false;
-  return fail(no);
-}
 uint64_t bloodshot_pathtrace_linear_reveal(
     const float *v, uint64_t nv, const uint32_t *i, uint64_t ni,
     const uint32_t *s, uint64_t ns, const uint32_t *maps, uint64_t nm,
     const float *p, uint64_t np, const float *reveal, uint64_t nr,
     uint32_t w, uint32_t h, float *out, uint64_t len) {
-  const char *no = reveal_refusal(reveal, nr);
-  if (no) return fail(no);
-  return bloodshot_pathtrace_control(v,nv,i,ni,s,ns,maps,nm,p,np,w,h,0,out,len);
+  const char *re = pt_reveal_pending(reveal, nr);
+  if (re) return fail(re);
+  uint64_t ok = bloodshot_pathtrace_control(v,nv,i,ni,s,ns,maps,nm,p,np,w,h,0,out,len);
+  pt_reveal_clear_pending();
+  return ok;
 }
 uint64_t bloodshot_pathtrace_linear_spheres(
     const float *v, uint64_t nv, const uint32_t *i, uint64_t ni,

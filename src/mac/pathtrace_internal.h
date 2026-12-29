@@ -14,6 +14,23 @@ enum {
     BsMaxHistory = BS_CAM_MAX_HISTORY
 };
 typedef id<MTLAccelerationStructure> BsAccel;
+// Unpacked BS_PLUME_EXT (-4) payload shared by BsFireBox, BsAetherUni, and
+// BsPlumeGpuDesc. Mirrors MSL PlumeExt (176 bytes, 16-byte aligned).
+typedef struct {
+    simd_float4 meta;   // has_ext (0/1), version (0 or BS_PLUME_EXT_VERSION), host rest_period ticks (0 = 144), 0
+    simd_float4 shape0; // source_noise, puff_freq_hz, premix, buoyancy
+    simd_float4 shape1; // smoke_weight, dissipation, evaporation, disturbance
+    simd_float4 shape2; // shredding, vorticity, baroclinic, flame_lifespan_s
+    simd_float4 shape3; // cooling_rate, rad_cooling, soot_yield, curl_scale
+    simd_float4 shape4; // rest_period_s, cold_buoyancy, 0, 0
+    simd_float4 look0;  // detail (0..4), detail_amp, detail_scale, strain_max
+    simd_float4 look1;  // density_toe, density_ceil, density_gamma, shadow_density
+    simd_float4 look2;  // anisotropy_back, back_weight, multi_scatter, emit_toe
+    simd_float4 look3;  // emit_ceil, emit_gamma, soot_mask_fire, fire_scatter_scale
+    simd_float4 look4;  // fire_scatter_tightness, light_scale, core_weight, soot_alpha
+} BsPlumeExt;
+static_assert(sizeof(BsPlumeExt) == 176 && alignof(BsPlumeExt) == 16,
+              "BsPlumeExt must match MSL PlumeExt");
 typedef struct {
     simd_float4 mode;    // render_mode, solver_flags, max_bounces, majorant_max
     simd_float4 albedo;  // spectral omega0 rgb, hg anisotropy g
@@ -28,8 +45,9 @@ typedef struct {
     simd_float4 pt1Flux; // secondary point/fire light flux rgb, pad
     simd_float4 micro;   // shutter ticks (open/close), rest radius (0 disables), Worley offset
     simd_float4 excl[BS_EXCLUDE_BOX_MAX * 4]; // 16 OBBs: 3 inv-rot rows (xyz, -dot(r,c)), (half_xyz, feather)
+    BsPlumeExt ext;      // unpacked BS_PLUME_EXT (defaults with meta.x == 0 when absent)
 } BsAetherUni;
-static_assert(sizeof(BsAetherUni) == 1216 && sizeof(BsAetherUni) < 4096,
+static_assert(sizeof(BsAetherUni) == 1392 && sizeof(BsAetherUni) < 4096,
               "BsAetherUni must match both Metal libraries");
 
 // Per-plume GPU descriptor bound via MapBank when a frame contains 2..BS_PLUME_MAX plumes.
@@ -40,12 +58,18 @@ enum {
     BsPlumeTexSootDir = 2,
     BsPlumeTexMaj = 3,
     BsPlumeTexR5Ord = 4,
-    BsPlumeTexPerSlot = 5,
+    // ae36 (rmode 2) and R5 (rmode 5) are mutually exclusive, so Ao aliases R5Ord.
+    BsPlumeTexAe36Ao = 4,
+    BsPlumeTexAe36Bo = 5,
+    BsPlumeTexAe36Ac = 6,
+    BsPlumeTexAe36Bc = 7,
+    BsPlumeTexPerSlot = 8,
     BsPlumeFlagSootDir = 1u << 0,
     BsPlumeFlagMaj = 1u << 1,
     BsPlumeFlagR5Ord = 1u << 2,
     BsPlumeFlagR5Lut = 1u << 3,
     BsPlumeFlagEmbers = 1u << 4,
+    BsPlumeFlagAe36 = 1u << 5,
 };
 typedef struct {
     simd_float4 center;   // world box center xyz, 1
@@ -64,14 +88,16 @@ typedef struct {
     simd_uint4 meta;      // x = texFlags, y = emberOffset (CoalLight), z = emberCount, w = pad
     simd_float4 activeCenter; // conservative nonempty AABB center xyz, 1 if nonempty else 0
     simd_float4 activeExtent; // conservative nonempty AABB half-size xyz, 0
+    simd_float4 micro;        // shutter ticks (open/close), rest radius (0 disables), Worley offset
+    BsPlumeExt ext;           // unpacked BS_PLUME_EXT (defaults with meta.x == 0 when absent)
 } BsPlumeGpuDesc;
-static_assert(sizeof(BsPlumeGpuDesc) == 256 && alignof(BsPlumeGpuDesc) == 16,
+static_assert(sizeof(BsPlumeGpuDesc) == 448 && alignof(BsPlumeGpuDesc) == 16,
               "BsPlumeGpuDesc must match MSL PlumeGpuDesc");
 typedef struct {
     simd_uint4 header;    // x = count (0..16), y = emitCount, z = pad, w = pad
     BsPlumeGpuDesc slot[BS_PLUME_MAX];
 } BsPlumeTable;
-static_assert(sizeof(BsPlumeTable) == 16 + BS_PLUME_MAX * 256,
+static_assert(sizeof(BsPlumeTable) == 16 + BS_PLUME_MAX * 448,
               "BsPlumeTable must match MSL PlumeTable");
 
 // One bit per field in a ray's intersection mask. Matches CryoSet in Metal.
@@ -104,6 +130,18 @@ typedef struct {
 } BsSpheres;
 
 typedef struct {
+    simd_float4 fog0;    // density, height_falloff, base_y, start_m
+    simd_float4 fog1;    // color.rgb, max_opacity
+    simd_float4 fog2;    // sun_inscatter, anisotropy, filter_glossy, caustic_cell
+    simd_float4 pupil;   // barrel clip, inverse squeeze, focal plane slopes (right, up)
+    simd_float4 fog3;    // sky_distance_m, sky_blend, variation, frequency
+    simd_float4 fog4;    // time_s, loop_hz, 0, 0
+    simd_float4 air0;    // lobe_g, lobe_weight, height_falloff, base_y
+    simd_float4 air1;    // loop_hz, firefly_limit (0 = off), 0, 0
+} BsTraceExtra;
+static_assert(sizeof(BsTraceExtra) == 128, "TraceExtra ABI");
+
+typedef struct {
     id<MTLBuffer> objects, descriptors, transforms, distribution, lightTree;
     id<MTLTexture> environment, plume, soot, sootDir, majorant, r5Ord, r5Lut;
     simd_float3 domeMean, domeUpper; // full sphere and upper hemisphere radiance
@@ -132,12 +170,7 @@ typedef struct {
     float coverageFilter;
     simd_float4 localLight;  // contact range, strength, first mist slot, mist count
     simd_float2 denoisePhi;
-    struct {
-        simd_float4 fog0;    // density, height_falloff, base_y, start_m
-        simd_float4 fog1;    // color.rgb, max_opacity
-        simd_float4 fog2;    // sun_inscatter, anisotropy, filter_glossy, caustic_cell
-        simd_float4 pupil;   // barrel clip, inverse squeeze, focal plane slopes (right, up)
-    } extra;
+    BsTraceExtra extra;
     simd_float4 causticCaster; // xyz = dielectric caster sphere center, w = radius (0 if none)
     simd_float3 sceneMin, sceneMax; // shadow-casting scene AABB (for directional-sun photons)
     float camera[BsCameraFloats];
@@ -333,6 +366,8 @@ typedef struct {
     NSArray<BsAccel> *meshes;
     NSData *meshMeta, *ranges;
     uint64_t gen;
+    // Increments only on bank replace, growth, or drop; never on in-place non-groom edits.
+    uint64_t groomGen;
 } BsTraceBank;
 BsTraceBank bs_trace_bank(void);
 void bs_trace_tlas_invalidate(void);
@@ -349,10 +384,10 @@ static inline bool bs_trace_err(char *err, size_t cap, const char *msg) {
 // One held pose (legacy final-mesh Patch3D) or a BsPatchMultiTag record stream
 // of 1-pose/2-pose DynamicMesh3D updates; consumed before bs_trace_prepare returns.
 enum {
-    BsDynMaxVerts = 2097152u,
-    BsDynMaxTris = 4194304u,
-    BsDynMaxIndices = 12582912u,
-    BsDynMaxPerFrame = 256u,
+    BsDynMaxVerts = BS_DYN_MESH_MAX_VERTS,
+    BsDynMaxTris = BS_DYN_MESH_MAX_TRIS,
+    BsDynMaxIndices = BS_DYN_MESH_MAX_INDICES,
+    BsDynMaxPerFrame = BS_DYN_MESH_MAX_PER_FRAME,
     BsPatchWindowTag = 0xFFFFFFFDu,
     BsPatchWindowMagic = 0x424D5731u,
     BsPatchMultiTag = 0xFFFFFFFEu,
@@ -395,6 +430,7 @@ NSString *bs_trace_surface_msl(unsigned motion);
 NSString *bs_trace_ids_msl(unsigned motion);
 NSString *bs_trace_pick_msl(unsigned motion);
 typedef struct { uint32_t x, y, w, h; } BsTraceRegion;
+BsTraceRegion bs_trace_region(void);
 enum { BsPickHeaderFloats = 48, BsPickLightFloats = 16, BsPickMaxLights = 64 };
 bool bs_trace_pick(BsTrace *frame, uint32_t w, uint32_t h, uint32_t px, uint32_t py,
                    float *out, uint64_t outLen, char *err, size_t cap);
@@ -405,6 +441,8 @@ NSString *bs_trace_pyro(void);
 NSString *bs_trace_aether(void);
 NSString *bs_trace_cryo(void);
 bool bs_cryo_validate(const BsObject *o, char *why, size_t cap);
+BsPlumeExt bs_plume_ext_default(void);
+bool bs_plume_ext_validate(const BsObject *o, BsPlumeExt *out, char *why, size_t cap);
 bool bs_cryo_add(BsCryoSet *set, const BsObject *o, NSUInteger index, char *err, size_t cap);
 BsAccel bs_trace_build(id<MTLCommandBuffer> cb,MTLAccelerationStructureDescriptor *desc,
                        char *err,size_t cap);
@@ -459,6 +497,7 @@ bool bs_photon_gather(id<MTLCommandBuffer> cb, id<MTLTexture> src, id<MTLTexture
                       char *err, size_t cap);
 NSString *bs_trace_air(void);
 bool bs_maps_prepare(const uint32_t *p,uint64_t n,char *err,size_t cap);
+uint64_t bs_maps_gen(void);
 const uint32_t *bs_map_record(float index);
 bool bs_map_key(const uint32_t *record,uint64_t *outGen,uint32_t *outOffset);
 bool bs_material_valid(const BsObject *o);

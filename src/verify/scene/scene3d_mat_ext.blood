@@ -139,21 +139,120 @@ priv fn check_plume_record(p: [f32], base: u64, frame: u64, k: u64) fails { Erro
     if !std.f32.is_finite(temp_k) || (temp_k != 0.0 && (temp_k < 1200.0 || temp_k > 8000.0)) {
         fail err(ErrorKind.Verify, "frame $frame: plume flame_temp_k=$temp_k must be 0 or in [1200, 8000] (object $k)")
     }
+    let chemi = p[base + PLUME_CHEMILUMINESCENCE]
+    if !std.f32.is_finite(chemi) || chemi < 0.0 {
+        fail err(ErrorKind.Verify, "frame $frame: plume chemiluminescence=$chemi must be finite and >= 0 (object $k)")
+    }
+    let visc = p[base + PLUME_VISCOSITY]
+    if !std.f32.is_finite(visc) || visc < 0.0 {
+        fail err(ErrorKind.Verify, "frame $frame: plume viscosity=$visc must be finite and >= 0 (object $k)")
+    }
+    let b_en = p[base + PLUME_BOUNDS_ENABLED]
+    if !std.f32.is_finite(b_en) || (b_en != 0.0 && b_en != 1.0) {
+        fail err(ErrorKind.Verify, "frame $frame: plume bounds enabled tag=$b_en must be 0 or 1 (object $k)")
+    }
+    if b_en == 1.0 {
+        for j in 0..3 {
+            let bc = p[base + PLUME_BOUNDS_X + j]
+            let bh = p[base + PLUME_BOUNDS_HX + j]
+            if !std.f32.is_finite(bc) || !std.f32.is_finite(bh) || bh <= 0.0 || !std.f32.is_finite(2.0 * bh) {
+                fail err(ErrorKind.Verify, "frame $frame: plume bounds must have finite center and positive finite half_size (object $k)")
+            }
+        }
+        let bf = p[base + PLUME_BOUNDS_FEATHER]
+        if !std.f32.is_finite(bf) || bf < 0.0 || bf > 1.0 {
+            fail err(ErrorKind.Verify, "frame $frame: plume bounds feather=$bf out of [0, 1] (object $k)")
+        }
+    }
     let diam = p[base]
     let height = p[base + INST_CTL]
     let age = p[base + INST_CTL + 1]
     let soot = p[base + INST_CTL + 2]
     let dur = p[base + 76]
+    let vel_ok = std.f32.is_finite(vx) && std.f32.is_finite(vy) && std.f32.is_finite(vz) &&
+        (vx != 0.0 || vy != 0.0 || vz != 0.0)
     if !std.f32.is_finite(diam) || diam <= 0.0 || !std.f32.is_finite(height) || height <= 0.0 ||
-        !std.f32.is_finite(vy) || vy <= 0.0 || !std.f32.is_finite(soot) || soot < 0.0 ||
+        !vel_ok || !std.f32.is_finite(soot) || soot < 0.0 ||
         !std.f32.is_finite(dur) || dur < 0.0 || !std.f32.is_finite(age) || age + shutter > 240.0 {
-        fail err(ErrorKind.Verify, "frame $frame: plume needs positive radius, height and rise, non-negative soot/duration_s, and age + shutter_s <= 240 s (object $k)")
+        fail err(ErrorKind.Verify, "frame $frame: plume needs positive radius and height, finite nonzero velocity, non-negative soot/duration_s, and age + shutter_s <= 240 s (object $k)")
     }
     let tag = p[base + PLUME_RESOLUTION]
     let max_res = if rmode != 0u32 { 485.0f32 } else { 176.0f32 }
     if !std.f32.is_finite(tag) || tag < 24.0 || tag > max_res {
         fail err(ErrorKind.Verify, "frame $frame: invalid plume resolution $tag (object $k)")
     }
+}
+
+priv fn check_plume_ext_range(v: f32, lo: f32, hi: f32, name: str, frame: u64, k: u64) fails { Error } {
+    if !std.f32.is_finite(v) || v < lo || v > hi {
+        fail err(ErrorKind.Verify, "frame $frame: plume $name=$v out of [$lo, $hi] (object $k)")
+    }
+}
+
+/// Mirrors `bs_plume_ext_validate` in `src/mac/pathtrace_material_mac.m` so
+/// invalid `PlumeShape3D` / `PlumeLook3D` values fail during CPU `--lint`.
+priv fn check_plume_ext_record(p: [f32], base: u64, frame: u64, k: u64) fails { Error } {
+    for j in 0..INST_WORDS {
+        if !std.f32.is_finite(p[base + j]) {
+            fail err(ErrorKind.Verify, "frame $frame: non-finite plume extension slot $j (object $k)")
+        }
+    }
+    let ver = p[base + PEXT_VERSION]
+    if ver != PLUME_EXT_VERSION {
+        fail err(ErrorKind.Verify, "frame $frame: unsupported plume extension version=$ver (object $k)")
+    }
+    if p[base + PEXT_RESERVED_46] != 0.0 {
+        fail err(ErrorKind.Verify, "frame $frame: plume extension reserved slot 46 must be 0 (object $k)")
+    }
+    check_plume_ext_range(p[base + PEXT_SOURCE_NOISE], 0.0, 1.0, "shape.source_noise", frame, k)?
+    check_plume_ext_range(p[base + PEXT_PUFF_FREQ_HZ], -1.0, 20.0, "shape.puff_freq_hz", frame, k)?
+    check_plume_ext_range(p[base + PEXT_PREMIX], 0.0, 1.0, "shape.premix", frame, k)?
+    check_plume_ext_range(p[base + PEXT_BUOYANCY], -2.0, 10.0, "shape.buoyancy", frame, k)?
+    check_plume_ext_range(p[base + PEXT_SMOKE_WEIGHT], 0.0, 5.0, "shape.smoke_weight", frame, k)?
+    check_plume_ext_range(p[base + PEXT_DISSIPATION], 0.0, 10.0, "shape.dissipation", frame, k)?
+    check_plume_ext_range(p[base + PEXT_EVAPORATION], 0.0, 5.0, "shape.evaporation", frame, k)?
+    check_plume_ext_range(p[base + PEXT_DISTURBANCE], 0.0, 2.0, "shape.disturbance", frame, k)?
+    check_plume_ext_range(p[base + PEXT_SHREDDING], 0.0, 2.0, "shape.shredding", frame, k)?
+    check_plume_ext_range(p[base + PEXT_VORTICITY], 0.0, 3.0, "shape.vorticity", frame, k)?
+    check_plume_ext_range(p[base + PEXT_BAROCLINIC], 0.0, 2.0, "shape.baroclinic", frame, k)?
+    check_plume_ext_range(p[base + PEXT_FLAME_LIFESPAN_S], 0.0, 10.0, "shape.flame_lifespan_s", frame, k)?
+    check_plume_ext_range(p[base + PEXT_COOLING_RATE], 0.0, 10.0, "shape.cooling_rate", frame, k)?
+    check_plume_ext_range(p[base + PEXT_RAD_COOLING], 0.0, 5.0, "shape.rad_cooling", frame, k)?
+    check_plume_ext_range(p[base + PEXT_SOOT_YIELD], 0.0, 5.0, "shape.soot_yield", frame, k)?
+    check_plume_ext_range(p[base + PEXT_CURL_SCALE], 0.0, 2.0, "shape.curl_scale", frame, k)?
+    check_plume_ext_range(p[base + PEXT_REST_PERIOD_S], 0.0, 4.0, "shape.rest_period_s", frame, k)?
+    check_plume_ext_range(p[base + PEXT_COLD_BUOYANCY], -2.0, 5.0, "shape.cold_buoyancy", frame, k)?
+    let detail = p[base + PEXT_DETAIL]
+    if std.f32.floor(detail) != detail || detail < 0.0 || detail > 4.0 {
+        fail err(ErrorKind.Verify, "frame $frame: plume look.detail=$detail out of integer [0, 4] (object $k)")
+    }
+    check_plume_ext_range(p[base + PEXT_DETAIL_AMP], 0.0, 2.0, "look.detail_amp", frame, k)?
+    check_plume_ext_range(p[base + PEXT_DETAIL_SCALE], 0.1, 8.0, "look.detail_scale", frame, k)?
+    check_plume_ext_range(p[base + PEXT_STRAIN_MAX], 0.0, 12.0, "look.strain_max", frame, k)?
+    let d_toe = p[base + PEXT_DENSITY_TOE]
+    let d_ceil = p[base + PEXT_DENSITY_CEIL]
+    check_plume_ext_range(d_toe, 0.0, 0.95, "look.density_toe", frame, k)?
+    if d_ceil <= 0.0 || d_ceil > 4.0 || d_ceil <= d_toe {
+        fail err(ErrorKind.Verify, "frame $frame: plume look.density_ceil=$d_ceil must be in (0, 4] and > density_toe=$d_toe (object $k)")
+    }
+    check_plume_ext_range(p[base + PEXT_DENSITY_GAMMA], 0.2, 4.0, "look.density_gamma", frame, k)?
+    check_plume_ext_range(p[base + PEXT_SHADOW_DENSITY], 0.05, 8.0, "look.shadow_density", frame, k)?
+    check_plume_ext_range(p[base + PEXT_ANISOTROPY_BACK], -0.95, 0.0, "look.anisotropy_back", frame, k)?
+    check_plume_ext_range(p[base + PEXT_BACK_WEIGHT], 0.0, 1.0, "look.back_weight", frame, k)?
+    check_plume_ext_range(p[base + PEXT_MULTI_SCATTER], 0.0, 2.0, "look.multi_scatter", frame, k)?
+    let e_toe = p[base + PEXT_EMIT_TOE]
+    let e_ceil = p[base + PEXT_EMIT_CEIL]
+    check_plume_ext_range(e_toe, 0.0, 0.95, "look.emit_toe", frame, k)?
+    if e_ceil <= 0.0 || e_ceil > 2.0 || e_ceil <= e_toe {
+        fail err(ErrorKind.Verify, "frame $frame: plume look.emit_ceil=$e_ceil must be in (0, 2] and > emit_toe=$e_toe (object $k)")
+    }
+    check_plume_ext_range(p[base + PEXT_EMIT_GAMMA], 0.2, 4.0, "look.emit_gamma", frame, k)?
+    check_plume_ext_range(p[base + PEXT_SOOT_MASK_FIRE], 0.0, 1.0, "look.soot_mask_fire", frame, k)?
+    check_plume_ext_range(p[base + PEXT_FIRE_SCATTER_SCALE], 0.0, 4.0, "look.fire_scatter_scale", frame, k)?
+    check_plume_ext_range(p[base + PEXT_FIRE_SCATTER_TIGHTNESS], 0.2, 8.0, "look.fire_scatter_tightness", frame, k)?
+    check_plume_ext_range(p[base + PEXT_LIGHT_SCALE], 0.0, 16.0, "look.light_scale", frame, k)?
+    check_plume_ext_range(p[base + PEXT_CORE_WEIGHT], 0.0, 2.0, "look.core_weight", frame, k)?
+    check_plume_ext_range(p[base + PEXT_SOOT_ALPHA], 0.0, 3.0, "look.soot_alpha", frame, k)?
 }
 
 @inline priv fn scene3d_mask_ref_valid(bits: u32) -> bool {
@@ -296,8 +395,11 @@ priv const SKIP_LIGHT_GROUP: u32 = 32u32
 priv const SKIP_CRYO: u32 = 64u32
 priv const SKIP_PLUME_EXCLUDE: u32 = 128u32
 priv const SKIP_PLUME_EXT: u32 = 256u32
-priv const SKIP_DRAW_METAL_ONLY: u32 = SKIP_LENS | SKIP_LIGHT_GROUP | SKIP_CRYO | SKIP_PLUME_EXCLUDE | SKIP_PLUME_EXT
-priv const SKIP_ALL_METAL_ONLY: u32 = 511u32
+priv const SKIP_LINEAR_FILTER: u32 = 512u32
+priv const SKIP_PASS_REVEAL: u32 = 1024u32
+priv const SKIP_FOG_AIR_EXT: u32 = 2048u32
+priv const SKIP_DRAW_METAL_ONLY: u32 = SKIP_LENS | SKIP_LIGHT_GROUP | SKIP_CRYO | SKIP_PLUME_EXCLUDE | SKIP_PLUME_EXT | SKIP_FOG_AIR_EXT
+priv const SKIP_ALL_METAL_ONLY: u32 = 4095u32
 
 @budget(max_heap_allocs: 0)
 priv fn scene3d_metal_only_bits(scene: Scene3D) -> u32 {
@@ -325,8 +427,19 @@ priv fn scene3d_metal_only_bits(scene: Scene3D) -> u32 {
     // `Scene3D.begin` omits `DRAW_KIND_LENS` on `target_os() != 1u8` and sets `lens_skipped`;
     // require a live camera header so a cleared 2D frame stays quiet, and still inspect packed records.
     let n = scene.params.len()
-    if scene.lens_skipped && n >= CAM_WORDS {
-        bits = bits | SKIP_LENS
+    if n >= CAM_WORDS {
+        if scene.lens_skipped {
+            bits = bits | SKIP_LENS
+        }
+        // A positive half-integer HDRI source encodes `Environment3D.linear_filter`
+        // (see `Environment3D.camera_source` and `src/linux/trace/gpu/packet.c`).
+        let env_src = scene.params[CAM_ENV_SOURCE]
+        if env_src > 0.0 && std.f32.is_finite(env_src) && env_src != std.f32.floor(env_src) {
+            bits = bits | SKIP_LINEAR_FILTER
+        }
+        if pass_reveal_active(scene.pass_reveal) {
+            bits = bits | SKIP_PASS_REVEAL
+        }
     }
     if n >= CAM_WORDS && (n - CAM_WORDS) % INST_WORDS == 0 {
         let draws = (n - CAM_WORDS) / INST_WORDS
@@ -335,17 +448,40 @@ priv fn scene3d_metal_only_bits(scene: Scene3D) -> u32 {
             let kind = scene.params[base + INST_KIND]
             if kind == DRAW_KIND_LENS { bits = bits | SKIP_LENS }
             if kind == DRAW_KIND_CRYO { bits = bits | SKIP_CRYO }
+            if kind == DRAW_KIND_FOG && (
+                scene.params[base + FOG_SKY_DISTANCE_M] > 0.0 ||
+                scene.params[base + FOG_SKY_BLEND] > 0.0 ||
+                scene.params[base + FOG_VARIATION] > 0.0 ||
+                scene.params[base + FOG_AIR_LOBE_WEIGHT] > 0.0 ||
+                scene.params[base + FOG_AIR_HEIGHT_FALLOFF] > 0.0 ||
+                scene.params[base + FOG_AIR_LOOP_HZ] > 0.0 ||
+                scene.params[base + FOG_AIR_FIREFLY] > 0.0
+            ) {
+                bits = bits | SKIP_FOG_AIR_EXT
+            }
             if kind == DRAW_KIND_PLUME {
                 let tag = scene.params[base + PLUME_RESOLUTION]
                 if tag == PLUME_EXCLUDE_BOX {
                     bits = bits | SKIP_PLUME_EXCLUDE
+                } else if tag == PLUME_EXT {
+                    bits = bits | SKIP_PLUME_EXT
                 } else if scene.params[base + PLUME_SOLVER_FLAGS] != 0.0 ||
                     scene.params[base + PLUME_RENDER_MODE] != 0.0 ||
                     scene.params[base + PLUME_CURL_DETAIL] != 0.0 ||
                     scene.params[base + PLUME_DROPLET_UM] != 0.0 ||
                     (tag > 0.0 && (scene.params[base + PLUME_SETTLING_SPEED] != 0.0 ||
                         scene.params[base + PLUME_EXPANSION] != 0.0 ||
-                        scene.params[base + PLUME_FLAME_TEMP_K] != 0.0)) {
+                        scene.params[base + PLUME_FLAME_TEMP_K] != 0.0 ||
+                        scene.params[base + PLUME_CHEMILUMINESCENCE] != 0.0 ||
+                        scene.params[base + PLUME_VISCOSITY] != 0.0 ||
+                        scene.params[base + PLUME_BOUNDS_X] != 0.0 ||
+                        scene.params[base + PLUME_BOUNDS_Y] != 0.0 ||
+                        scene.params[base + PLUME_BOUNDS_Z] != 0.0 ||
+                        scene.params[base + PLUME_BOUNDS_ENABLED] != 0.0 ||
+                        scene.params[base + PLUME_BOUNDS_HX] != 0.0 ||
+                        scene.params[base + PLUME_BOUNDS_HY] != 0.0 ||
+                        scene.params[base + PLUME_BOUNDS_HZ] != 0.0 ||
+                        scene.params[base + PLUME_BOUNDS_FEATHER] != 0.0)) {
                     bits = bits | SKIP_PLUME_EXT
                 }
             }
@@ -390,7 +526,16 @@ priv fn scene3d_skipped_warnings(bits: u32, os: u8) -> Vec<str> {
         out.push("$platform: Scene3D volume exclusion boxes (PLUME_EXCLUDE_BOX) require the Metal backend on macOS (rejected by non-macOS tracers)")
     }
     if (bits & SKIP_PLUME_EXT) != 0u32 {
-        out.push("$platform: Scene3D plume extended solver/render/curl/droplet/settling/expansion/flame_temp_k fields require the Metal backend on macOS (rejected by non-macOS tracers)")
+        out.push("$platform: Scene3D plume extended solver/render/curl/droplet/settling/expansion/flame_temp_k/chemiluminescence/viscosity/bounds fields require the Metal backend on macOS (rejected by non-macOS tracers)")
+    }
+    if (bits & SKIP_LINEAR_FILTER) != 0u32 {
+        out.push("$platform: Environment3D.linear_filter is supported on the CPU tracer and skipped on wgpu/WGSL (GPU support requires MetalRT on macOS)")
+    }
+    if (bits & SKIP_PASS_REVEAL) != 0u32 {
+        out.push("$platform: PassReveal3D is supported on the CPU tracer and skipped on wgpu/WGSL (GPU support requires MetalRT on macOS)")
+    }
+    if (bits & SKIP_FOG_AIR_EXT) != 0u32 {
+        out.push("$platform: extended Fog (sky_distance_m, sky_blend, variation) and Air3D (lobe_weight, height_falloff, loop_hz, firefly_limit) fields are supported on the CPU tracer and skipped on wgpu/WGSL (GPU support requires MetalRT on macOS)")
     }
     out
 }

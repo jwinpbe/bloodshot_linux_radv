@@ -54,7 +54,7 @@ priv fn sp_snow(fall: f32) -> Vec<f32> needs { Host } fails { Error } {
     let flakes = SphereCloud3D {}
     for i in 0..6u32 {
         flakes.push_droplet(Droplet {
-            pos: v3(-1.5 + i.to_f32() * 0.6, 1.4, 0.0), radius: 0.03, vel: v3(0.0, -fall, 0.0),
+            position: v3(-1.5 + i.to_f32() * 0.6, 1.4, 0.0), radius: 0.03, velocity: v3(0.0, -fall, 0.0),
             stretch: 0.7, axis: .Some(v3(0.0, 1.0, 0.0)),
         })
     }
@@ -211,10 +211,10 @@ priv fn sp_shade_run() needs { Host } fails { Error } {
     })
     let tinted = SphereCloud3D {}
     tinted.push_droplet(Droplet {
-        pos: v3(0.75, 0.0, 0.0), radius: 0.32, tint: v3(0.98, 0.03, 0.03),
+        position: v3(0.75, 0.0, 0.0), radius: 0.32, tint: v3(0.98, 0.03, 0.03),
     })
     tinted.push_droplet(Droplet {
-        pos: v3(0.75, 0.55, 0.0), radius: 0.22, tint: v3(0.03, 0.95, 0.05),
+        position: v3(0.75, 0.55, 0.0), radius: 0.22, tint: v3(0.03, 0.95, 0.05),
     })
     s.sphere_cloud(tinted, Transform3D {}, Material3D {
         albedo: v3(0.95, 0.95, 0.95), roughness: 0.55,

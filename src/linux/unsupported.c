@@ -51,6 +51,11 @@ static uint64_t stage_canvas_result(const char *err) {
   bs_canvas_set_error(err);
   return err ? 0u : 1u;
 }
+// Validate and stage PassReveal3D parameters for the active Scene3D
+// (rendered by the Linux/Windows CPU tracer; unsupported on wgpu/WGSL).
+uint64_t bloodshot_canvas_pass_reveal(const float *p, uint64_t n) {
+  return stage_canvas_result(pt_reveal_stage(p, n));
+}
 // Validate and stage analytic SphereCloud3D side-tables for the active Scene3D
 // (CPU renders all modes; wgpu/WGSL renders plain, stretched, moving, and tinted clouds).
 uint64_t bloodshot_canvas_spheres(const float *spheres, uint64_t ns,
@@ -116,3 +121,24 @@ uint64_t bloodshot_liquid_surface(const float *, uint64_t, const uint32_t *, uin
 uint64_t bloodshot_liquid_surface_read(uint64_t, float *, uint64_t, uint32_t *, uint64_t) {
     return 0;
 }
+
+#ifdef _WIN32
+// Windows keeps the synchronous 8-bit PNG export path; open returns 0 so
+// PngBatchWriter falls back cleanly without a native queue.
+uint64_t bloodshot_image_png_queue_open(void) { return 0; }
+uint64_t bloodshot_image_png_queue_submit(
+    uint64_t, const uint8_t *, uint64_t, const uint8_t *, uint64_t,
+    const uint8_t *, uint64_t, uint64_t, uint64_t, uint32_t) {
+  return 0;
+}
+uint64_t bloodshot_image_png_queue_reap(uint64_t, uint32_t) { return 0; }
+void bloodshot_image_png_queue_close(uint64_t) {}
+#else
+// Linux keeps the headless ui.Window PNG path (and image_png_queue_* for batches);
+// return 2 so callers fall back cleanly.
+uint64_t bloodshot_image_write_png_slice(
+    const uint8_t *, uint64_t, const uint8_t *, uint64_t,
+    uint64_t, uint64_t, uint32_t) {
+  return 2;
+}
+#endif

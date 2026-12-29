@@ -4,13 +4,76 @@
 /// triangle-interior/edge-solid contacts so curved domes and box rims never poke through.
 namespace bloodshot
 
+priv fn AvbdWorld.collider_valid(collider: XpbdCollider) -> bool {
+    let min_norm_sq: f64 = 1.0e-16
+    if !vector_finite(collider.position) || !vector_finite(collider.linear_vel) || !vector_finite(collider.angular_vel) {
+        return false
+    }
+    if !std.f32.is_finite(collider.friction) || collider.friction < 0.0 ||
+       !std.f32.is_finite(collider.static_friction) || collider.static_friction < 0.0 ||
+       !std.f32.is_finite(collider.restitution) || collider.restitution < 0.0 {
+        return false
+    }
+    let q = collider.rotation
+    let (qx, qy, qz, qw) = (q.x.to_f64(), q.y.to_f64(), q.z.to_f64(), q.w.to_f64())
+    let q2 = qx * qx + qy * qy + qz * qz + qw * qw
+    if !std.f64.is_finite(q2) || !(q2 > min_norm_sq) { return false }
+    match collider.shape {
+        .Box { half } => vector_finite(half) && half.x > 0.0 && half.y > 0.0 && half.z > 0.0,
+        .Sphere { radius } => std.f32.is_finite(radius) && radius > 0.0,
+        .Cylinder { radius, half_height } => {
+            std.f32.is_finite(radius) && radius > 0.0 && std.f32.is_finite(half_height) && half_height > 0.0
+        }
+        .Capsule { radius, half_height } => {
+            std.f32.is_finite(radius) && radius > 0.0 && std.f32.is_finite(half_height) && half_height >= 0.0
+        }
+        .Plane { normal, offset } => {
+            if !vector_finite(normal) || !std.f32.is_finite(offset) { return false }
+            let n = f64vec_from_v3(normal)
+            let n2 = n.dot(n)
+            std.f64.is_finite(n2) && n2 > min_norm_sq
+        }
+    }
+}
+
+/// Replace the analytic collider at slot `id` (for example, updated pose or
+/// velocity between steps). Returns `false` and leaves the existing collider
+/// and its ALM duals untouched on an out-of-range `id` or any non-finite,
+/// negative-material, or degenerate parameter. Preserves persistent ALM duals
+/// when the `XpbdShape` variant is unchanged, and resets slot `id`'s vertex and
+/// triangle-solid duals in place when the shape variant changes. Zero heap
+/// allocations.
+pub fn AvbdWorld.set_collider(mut w: AvbdWorld, id: u32, collider: XpbdCollider) -> bool {
+    let idx = id.to_u64()
+    let nc = w.colliders.len()
+    if idx >= nc || !AvbdWorld.collider_valid(collider) { return false }
+    let kind_changed = !colstep_xpbd_same_kind(w.colliders[idx].shape, collider.shape)
+    w.colliders[idx] = clone_xpbd_collider(collider)
+    if !kind_changed { return true }
+    w.prev_colliders[idx] = clone_xpbd_collider(collider)
+    let empty = empty_solid_dual()
+    for i in 0..w.pos.len() {
+        w.solid_duals[i * nc + idx] = empty
+    }
+    let keep: u64 = 0
+    for k in 0..w.tri_solid_duals.len() {
+        let e = w.tri_solid_duals[k]
+        if (e.key >> 36) != idx {
+            w.tri_solid_duals[keep] = e
+            keep += 1
+        }
+    }
+    w.tri_solid_duals.truncate(keep)
+    true
+}
+
 @inline
 priv fn solid_frame_from(c: XpbdCollider) -> AvbdSolidFrame {
-    let rot = quatd_from_rigid(c.rot)
+    let rot = quatd_from_rigid(c.rotation)
     let fd = std.f64.max(c.friction.to_f64(), 0.0)
     let fs = std.f64.max(c.static_friction.to_f64(), fd)
     AvbdSolidFrame {
-        shape: c.shape, pos: f64vec_from_v3(c.pos), rot,
+        shape: c.shape, pos: f64vec_from_v3(c.position), rot,
         lin_vel: f64vec_from_v3(c.linear_vel), ang_vel: f64vec_from_v3(c.angular_vel),
         fd, fs, axis_aligned: quatd_is_identity(rot),
     }
@@ -25,6 +88,17 @@ priv fn solid_to_local(f: AvbdSolidFrame, p: space3d.Vec3) -> space3d.Vec3 {
 @inline
 priv fn solid_surface_vel(f: AvbdSolidFrame, p: space3d.Vec3) -> space3d.Vec3 {
     f.lin_vel.add(f.ang_vel.cross(p.sub(f.pos)))
+}
+
+/// Substep normal surface speed of collider `ci` at `p` from its interpolated SDF displacement.
+@inline
+priv fn solid_pen_normal_vel(w: AvbdWorld, ci: u64, sub: u32, substeps: u32, p: space3d.Vec3, d_cur: f64, n_cur: space3d.Vec3, inv_h: f64) -> f64 {
+    let (prev, curr) = (w.prev_colliders[ci], w.colliders[ci])
+    if colstep_xpbd_pose_eq(prev, curr) || !colstep_xpbd_same_kind(prev.shape, curr.shape) { return 0.0 }
+    let c0 = if sub == 0u32 { clone_xpbd_collider(prev) } else { colstep_xpbd_at(prev, curr, sub - 1u32, substeps) }
+    let (d0, n0) = solid_frame_sdf(solid_frame_from(c0), p)
+    let vn = (d0 - d_cur) * inv_h
+    if std.f64.is_finite(vn) && n0.dot(n_cur) > 0.0 { vn } else { 0.0 }
 }
 
 priv fn solid_box_sdf(half: V3, p: space3d.Vec3) -> (f64, space3d.Vec3) {
@@ -299,7 +373,7 @@ priv fn AvbdWorld.collect_tri_solid_for(
         let (dc, _) = solid_frame_sdf(sc.frames[ci_u], w.pos[ic])
         let min_vd = std.f64.min(da, std.f64.min(db, dc))
         match shape {
-            .Sphere { .. } => {
+            .Sphere => {
                 let (ba, bb, bc) = closest_bary_origin_f64(lad, lbd, lcd)
                 w.try_push_tri_contact(mut sc, ci, tri_solid_key(ci, ti, 0u32), t, ba, bb, bc, min_vd, margin, inv_h2)
             }
@@ -318,15 +392,15 @@ priv fn AvbdWorld.collect_tri_solid_for(
             .Box { half } => {
                 w.collect_tri_box(mut sc, ci, ti, t, la, lb, lc, half, pad, min_vd, margin, inv_h2)
             }
-            .Plane { .. } => {}
+            .Plane => {}
         }
     }
 }
 
 /// Prepare active vertex-solid and triangle-solid contacts and warm-start `(k, lambda)`.
 priv fn prepare_solid_contacts(
-    mut w: AvbdWorld, mut sc: AvbdScratch, inv_h2: f64,
-    alpha: f64, gamma: f64, max_disp: f64,
+    mut w: AvbdWorld, mut sc: AvbdScratch, sub: u32, substeps: u32,
+    inv_h: f64, inv_h2: f64, alpha: f64, gamma: f64, max_disp: f64,
 ) {
     let np = w.pos.len()
     let nc = w.colliders.len()
@@ -336,6 +410,7 @@ priv fn prepare_solid_contacts(
     sc.tri_contact_duals.clear()
     fill_scratch_vec(mut sc.vert_in_contact, np, false)
     fill_scratch_vec(mut sc.vert_prev_pen_n, np, f64vec_zero())
+    fill_scratch_vec(mut sc.vert_prev_pen_vn, np, 0.0)
     if nc == 0 {
         w.tri_solid_duals.clear()
         fill_scratch_vec(mut sc.vert_active_col, 0, false)
@@ -343,7 +418,7 @@ priv fn prepare_solid_contacts(
         sc.tc_items.clear()
         return
     }
-    for ci in 0..nc { sc.frames.push(solid_frame_from(w.colliders[ci])) }
+    for ci in 0..nc { sc.frames.push(solid_frame_from(colstep_xpbd_at(w.prev_colliders[ci], w.colliders[ci], sub, substeps))) }
     fill_scratch_vec(mut sc.vert_active_col, np * nc, false)
     let margin = std.f64.max(0.002, 2.0 * max_disp + 0.001)
     for i in 0..np {
@@ -358,7 +433,10 @@ priv fn prepare_solid_contacts(
             let (d_prev, n_prev) = solid_frame_sdf(sc.frames[ci], p_prev)
             let (d_cur, _) = solid_frame_sdf(sc.frames[ci], p_cur)
             let d_min = std.f64.min(d_prev, d_cur)
-            if d_prev < r - 1.0e-7 { sc.vert_prev_pen_n[i] = n_prev }
+            if d_prev < r - 1.0e-7 {
+                sc.vert_prev_pen_n[i] = n_prev
+                sc.vert_prev_pen_vn[i] = solid_pen_normal_vel(w, ci, sub, substeps, p_prev, d_prev, n_prev, inv_h)
+            }
             if d_min - r < margin {
                 sc.vert_active_col[slot] = true
                 let old = w.solid_duals[slot]
@@ -390,9 +468,10 @@ priv fn prepare_solid_contacts(
         let pp = f64vec_add_scaled(f64vec_add_scaled(sc.prev[ia].scaled(tc.ba), sc.prev[ib], tc.bb), sc.prev[ic], tc.bc)
         let (d_prev, n_prev) = solid_frame_sdf(sc.frames[tc.ci.to_u64()], pp)
         if d_prev < tc.radius - 1.0e-7 {
+            let pvn = solid_pen_normal_vel(w, tc.ci.to_u64(), sub, substeps, pp, d_prev, n_prev, inv_h)
             for (vi, bw) in [(ia, tc.ba), (ib, tc.bb), (ic, tc.bc)] {
                 if bw > 0.05 && f64vec_len2(sc.vert_prev_pen_n[vi]) < 0.5 {
-                    sc.vert_prev_pen_n[vi] = n_prev
+                    sc.vert_prev_pen_n[vi] = n_prev; sc.vert_prev_pen_vn[vi] = pvn
                 }
             }
         }
@@ -440,7 +519,8 @@ priv fn prepare_solid_contacts(
 @inline
 priv fn count_active_solid_vertex(w: AvbdWorld, sc: AvbdScratch, i: u64) -> u32 {
     let nc = sc.frames.len()
-    if nc == 0 { return 0u32 }
+    let has_mc = !w.mesh_colliders.is_empty()
+    if nc == 0 { return if has_mc { avbdmc_count_active_vertex(w, sc, i) } else { 0u32 } }
     let cnt: u32 = 0u32
     let (pi, ri) = (w.pos[i], w.radius[i])
     for ci in 0..nc {
@@ -464,6 +544,7 @@ priv fn count_active_solid_vertex(w: AvbdWorld, sc: AvbdScratch, i: u64) -> u32 
         let dual = sc.tri_contact_duals[tci]
         if dual.k_n * (d - tc.radius) + dual.lam_n < 0.0 { cnt += 1u32 }
     }
+    if has_mc { cnt += avbdmc_count_active_vertex(w, sc, i) }
     cnt
 }
 
@@ -475,7 +556,7 @@ priv fn eval_tri_contact_bary(
     f: AvbdSolidFrame, tc: AvbdTriContact,
     pa: space3d.Vec3, pb: space3d.Vec3, pc: space3d.Vec3,
 ) -> (f64, f64, f64) {
-    if f.shape is .Sphere { .. } {
+    if f.shape is .Sphere {
         closest_bary_origin_f64(pa.sub(f.pos), pb.sub(f.pos), pc.sub(f.pos))
     } else {
         (tc.ba, tc.bb, tc.bc)
@@ -489,7 +570,8 @@ priv fn accum_solid_vertex(
     mut grad: space3d.Vec3, mut hess: Sym3d,
 ) -> u32 {
     let nc = sc.frames.len()
-    if nc == 0 { return 0u32 }
+    let has_mc = !w.mesh_colliders.is_empty()
+    if nc == 0 { return if has_mc { avbdmc_accum_vertex(w, sc, i, h, mut grad, mut hess) } else { 0u32 } }
     let hits: u32 = 0u32
     let (pi, p_prev, ri, pf) = (w.pos[i], sc.prev[i], w.radius[i], w.friction[i])
     for ci in 0..nc {
@@ -542,13 +624,15 @@ priv fn accum_solid_vertex(
             hits += 1u32
         }
     }
+    if has_mc { hits += avbdmc_accum_vertex(w, sc, i, h, mut grad, mut hess) }
     hits
 }
 
 /// Update ALM duals for all active vertex-solid and triangle-solid contacts.
 priv fn update_solid_duals(mut w: AvbdWorld, mut sc: AvbdScratch, h: f64, beta: f64) -> u32 {
     let nc = sc.frames.len()
-    if nc == 0 { return 0u32 }
+    let has_mc = !w.mesh_colliders.is_empty()
+    if nc == 0 { return if has_mc { avbdmc_update_duals(mut w, mut sc, h, beta) } else { 0u32 } }
     let active: u32 = 0u32
     for i in 0..w.pos.len() {
         if !(w.mass[i] > 0.0) { continue }
@@ -583,6 +667,7 @@ priv fn update_solid_duals(mut w: AvbdWorld, mut sc: AvbdScratch, h: f64, beta: 
         }
         sc.tri_contact_duals[k] = next
     }
+    if has_mc { active += avbdmc_update_duals(mut w, mut sc, h, beta) }
     active
 }
 
@@ -595,4 +680,18 @@ priv fn commit_tri_solid_duals(mut w: AvbdWorld, sc: AvbdScratch) {
             w.tri_solid_duals.push(AvbdTriSolidEntry { key: sc.tri_contact_keys[k], dual: d })
         }
     }
+}
+
+/// True when static-contact equilibrium damping is allowed (no moving colliders,
+/// nonzero damping). Stateless so checkpoint/resume stays 100% bit-identical.
+priv fn can_damp_resting_cloth(w: AvbdWorld) -> bool {
+    if !(w.cfg.damping > 0.0) || (w.colliders.is_empty() && w.mesh_colliders.is_empty()) { return false }
+    if avbdmc_any_moving(w) { return false }
+    for ci in 0..w.colliders.len() {
+        let c = w.colliders[ci]
+        if c.linear_vel.dot(c.linear_vel) > 0.0 || c.angular_vel.dot(c.angular_vel) > 0.0 || !colstep_xpbd_pose_eq(w.prev_colliders[ci], c) {
+            return false
+        }
+    }
+    true
 }

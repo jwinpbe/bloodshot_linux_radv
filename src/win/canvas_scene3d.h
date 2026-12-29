@@ -76,24 +76,12 @@ uint64_t bloodshot_pathtrace_linear(
     const float *p, uint64_t np, uint32_t w, uint32_t h, float *out, uint64_t len) {
   return bloodshot_pathtrace_control(v, nv, i, ni, s, ns, maps, nm, p, np, w, h, 0, out, len);
 }
-static const char *reveal_refusal(const float *p, uint64_t n) {
-  if (n == 0u) return NULL;
-  if (!p || n != 20u) return "Scene3D pass reveal expects 0 or 20 floats";
-  return "Trace3D.pass_reveal requires MetalRT on macOS";
-}
-uint64_t bloodshot_canvas_pass_reveal(const float *p, uint64_t n) {
-  const char *no = reveal_refusal(p, n);
-  if (!no) return 1;
-  frame.film.traced = false;
-  return fail(no);
-}
 uint64_t bloodshot_pathtrace_linear_reveal(
     const float *v, uint64_t nv, const uint32_t *i, uint64_t ni,
     const uint32_t *s, uint64_t ns, const uint32_t *maps, uint64_t nm,
     const float *p, uint64_t np, const float *reveal, uint64_t nr,
     uint32_t w, uint32_t h, float *out, uint64_t len) {
-  const char *no = reveal_refusal(reveal, nr);
-  if (no) return fail(no);
+  if (nr != 0u && (!reveal || nr != 20u)) return fail("Scene3D pass reveal expects 0 or 20 floats");
   return bloodshot_pathtrace_control(v, nv, i, ni, s, ns, maps, nm, p, np, w, h, 0, out, len);
 }
 uint64_t bloodshot_pathtrace_linear_spheres(

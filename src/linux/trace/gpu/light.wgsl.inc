@@ -203,11 +203,11 @@ struct Split { total:vec3f, diff:vec3f, }
 struct Candidate { p:vec3f, d:vec3f, flux:vec3f, diff:vec3f, distance:f32, star:u32, skip:u32, misW:f32, diffW:f32, }
 fn importance(flux:vec3f)->f32 {return (flux.x+flux.y+flux.z)*(1./3.);}
 fn evaluateCandidate(s:Surface,l:Closure,u:vec3f,last:bool,pilot:bool)->Candidate {
-    var p=offset(s.point,s.geometric);
+    var p=surfOffset(s,s.geometric);
     if(hasFiber && l.fiber) {p=s.point;}
     var light=propose(p,u.x,u.y,u.z,last,pilot);
     if(l.through>0. && dot(light.d,s.axes[2])<0.) {
-        p=offset(s.point,-s.geometric);
+        p=surfOffset(s,-s.geometric);
         light=propose(p,u.x,u.y,u.z,last,pilot);
     }
     if(light.pdf<=0. || peak(light.power)<=0.) {return Candidate();}
@@ -236,18 +236,18 @@ fn connect(pick:Candidate,scale:f32,time:f32,key:u32,s:Surface,l:Closure)->Split
     let ray=Ray(pick.p,pick.d);
     var start=0.;
     if(hasFiber && l.fiber) {start=fiberExit(s,l.id,ray,time,pick.distance,2u);}
-    var vis=vec3f(1);
-    if(hasStar && pick.star!=none) {
-        let h=traverse(ray,time,nearestShadow,start,far);
-        if(h.id!=pick.star) {return Split();}
-        vis*=coronaT(objects[pick.star],ray,h.t,key+4u);
-    } else {vis=visibilityFrom(ray,pick.distance,time,start,pick.skip);}
+    let hit=visibilitySkipped(ray,pick.distance,time,start,pick.skip,select(none,pick.star,hasStar));
+    var vis=hit.tau;
+    let skipped=hit.skipped;
     if(peak(vis)<=0.) {return Split();}
+    if(hasStar && pick.star!=none) {
+        vis*=coronaT(objects[pick.star],ray,hit.t,key+4u);
+        if(peak(vis)<=0.) {return Split();}
+    }
     var flux=pick.flux;
     var diff=pick.diff;
     // A BSDF continuation ray stops on an ignored shadow_group occluder, so NEE owns the full weight.
-    if(pick.skip!=0u && min(pick.misW,pick.diffW)<1. &&
-       occluded(ray,time,start,pick.distance*(1.-1./262144.),pick.skip,true)) {
+    if(skipped) {
         if(pick.diffW==pick.misW) {
             if(pick.misW>1.e-12 && pick.misW<1.) {
                 flux/=pick.misW;

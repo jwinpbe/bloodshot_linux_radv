@@ -3,6 +3,8 @@
 // pathtrace_plume_mac.m; all state is under the canvas lock.
 #import "pathtrace_plume_slots.h"
 #include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include "pathtrace_plume_emit.h"
 #pragma GCC visibility push(hidden)
@@ -10,7 +12,7 @@
 static id<MTLBuffer> g_plumeTableBuf, g_plumeEmbersBuf;
 
 typedef struct {
-    id<MTLTexture> hot, soot, sootDir, maj, r5Ord, r5Lut;
+    id<MTLTexture> hot, soot, sootDir, maj, r5Ord, r5Lut, rest36[4];
     id<MTLBuffer> embers;
     simd_float3 center, extent, activeCenter, activeExtent;
     float feather;
@@ -19,7 +21,8 @@ typedef struct {
     bool hasEmbers, nonempty;
 } BsPlumeResult;
 
-static bool distill_one(BsTrace *frame,const BsObject *source,NSUInteger srcIdx,NSUInteger nextSrcIdx,
+static bool distill_one(BsTrace *frame,const BsObject *source,const BsPlumeExt *ext,
+                        NSUInteger srcIdx,NSUInteger nextSrcIdx,
                         uint32_t sourceCount,uint32_t pi,bool hasAirBox,const BsAetherUni *fields,
                         unsigned sflags,unsigned rmode,bool coupled,
                         id<MTLBuffer> vertices,id<MTLBuffer> indices,BsPlumeResult *out,char *err,size_t cap) {
@@ -29,24 +32,30 @@ static bool distill_one(BsTrace *frame,const BsObject *source,NSUInteger srcIdx,
     float pitch=source->finish.y, curlDetail=source->scatter.z;
     bool impact=(sflags & BsPlumeImpact)!=0;
     simd_float3 center, half;
-    if (hasAirBox) {
-        center=simd_make_float3(c[BS_CAM_AIR_BOX_X],c[BS_CAM_AIR_BOX_Y],c[BS_CAM_AIR_BOX_Z]);
-        half=simd_make_float3(c[BS_CAM_AIR_BOX_HX],c[BS_CAM_AIR_BOX_HY],c[BS_CAM_AIR_BOX_HZ]);
-    } else {
-        vent_domain_box(source,&center,&half);
-        if (sourceCount==1u || pi==0u) vent_domain(c,source);
+    float feather=0.f;
+    bool hasOwnBox=resolve_plume_domain(source,c,hasAirBox,&center,&half,&feather);
+    if (!hasOwnBox && !hasAirBox && (sourceCount==1u || pi==0u)) {
+        vent_domain(c,source);
+    } else if (hasOwnBox && sourceCount==1u && coupled) {
+        // Coupled transport reads the single-plume camera box rather than PlumeTable.
+        for (int j=0;j<3;++j) {
+            c[BS_CAM_AIR_BOX_X+j]=center[j];
+            c[BS_CAM_AIR_BOX_HX+j]=half[j];
+        }
+        c[BS_CAM_AIR_BOX_FEATHER]=feather;
+        if (!hasAirBox) c[BS_CAM_AIR_BOX_ENABLED]=-1.f;
     }
     BsFireBox box={0};
     box.span=simd_make_float4(2*half.x,2*half.y,2*half.z,source->detail.y);
     box.lo=simd_make_float4(center.x-half.x,center.y-half.y,center.z-half.z,source->surface.x);
     float scale=resolution/simd_reduce_max(box.span.xyz);
     box.grid=simd_make_float4(cells(box.span.x,scale),cells(box.span.y,scale),cells(box.span.z,scale),1.f/BsPlumeTickHz);
-    if ((resolution>320.f || coupled) && !dense_safe(&box,sflags,BsPlumeAnchors,err,cap)) return false;
     box.tip=simd_make_float4(source->origin.xyz,source->x.x*.5f);
     box.jet=source->base;
     box.chemistry=simd_make_float4(source->cone.x,source->cone.z,source->lamp.x,source->cone.w);
     box.power=simd_make_float4(source->emit.xyz,source->optic.w);
     box.solver=simd_make_float4((float)sflags,(float)rmode,coupled ? 0.f : source->fuzz.w,coupled ? 0.f : source->surface.y);
+    box.ext=*ext;
     // In single-plume scenes attach all burst jets as before; in multi-plume scenes
     // attach burst jets emitted between this plume and the next (matching Scene3D.burst).
     NSUInteger j0=(sourceCount==1u) ? 0 : srcIdx+1;
@@ -65,18 +74,32 @@ static bool distill_one(BsTrace *frame,const BsObject *source,NSUInteger srcIdx,
         box.streams.x+=1;
     }
     if (box.streams.x>0) box.grid.w=1.f/(BsPlumeTickHz*2);
-    // Camera, shutter, extrinsic lighting and soot tint do not change the velocity solve.
+    // Camera, shutter, extrinsic lighting, soot tint and look-only extension
+    // fields do not change the velocity solve; keep only shape0..shape4 in the
+    // fluid-sim checkpoint key. (Refinement and shading always re-run per
+    // exposure, and canvas/temporal caches hash the full BS_PLUME_EXT packet.)
     BsFireBox dynamics=box;
     dynamics.chemistry.y=0;
     dynamics.solver.w=0;
+    dynamics.ext.meta=simd_make_float4(0,0,0,0);
+    dynamics.ext.look0=simd_make_float4(0,0,0,0);
+    dynamics.ext.look1=simd_make_float4(0,0,0,0);
+    dynamics.ext.look2=simd_make_float4(0,0,0,0);
+    dynamics.ext.look3=simd_make_float4(0,0,0,0);
+    dynamics.ext.look4=simd_make_float4(0,0,0,0);
     NSMutableData *key=[NSMutableData dataWithBytes:&dynamics length:sizeof(dynamics)];
+    float visc=coupled ? 0.f : source->surface.w;
+    if (visc>0.f) [key appendBytes:&visc length:sizeof(visc)];
     BsMovingObbSet moving;
     collect_plume_key_and_lights(frame,objects,&box,age,shutter,&moving,key);
     bool hit=false;
     unsigned slotIdx=0;
     BsPlumeSlot *sl=bs_plume_acquire_slot(key,sflags,&slotIdx,&hit);
+    if (getenv("BLOODSHOT_GPU_INFO"))
+        fprintf(stderr,"plume_slot[%u] slot=%u cache=%s\n",pi,slotIdx,hit ? "hit" : "miss");
     sl->solverFlags=sflags;
     sl->renderMode=rmode;
+    sl->viscosity=visc;
     bs_aether_select_slot(slotIdx);
     sl->moving=moving;
     if (!hit) {
@@ -100,21 +123,33 @@ static bool distill_one(BsTrace *frame,const BsObject *source,NSUInteger srcIdx,
     fill_aether_uni(&sl->aetherUni,frame,source,&box,fields,sflags,rmode,coupled);
     bool hasMov=(sl->meshVel!=nil || sl->moving.meta.x>0u);
     bool hasSettle=!coupled && box.solver.z>0.f;
-    if ((sflags || rmode || hasMov || hasSettle) &&
-        !bs_aether_init(bs_plume_library(),&box,sflags,rmode,hasMov,hasSettle,err,cap)) {
+    bool hasVisc=visc>0.f;
+    if ((sflags || rmode || hasMov || hasSettle || hasVisc) &&
+        !bs_aether_init(bs_plume_library(),&box,sflags,rmode,hasMov,hasSettle,hasVisc,err,cap)) {
         bs_plume_slot_forget(slotIdx);
         return false;
     }
     // Coupled/D3 plumes store exhaust, steam-box and light counts in `micro` and
-    // skip allocating fluid scratch grids, so never enable ae36 micro-rest capture
-    // on coupled/impact plumes (or when multiple plumes share scratch).
-    const unsigned need36 = BsPlumeFlowMap | BsPlumeWorleyCauli |
-                            BsPlumeScaleInvariant | BsPlumeSteamOnly;
-    if (sourceCount==1u && !coupled && !impact && rmode==2 && (sflags & need36)==need36 && curlDetail>0.55f) {
-        bs_plume_capture_steam_scratch(frame->steam);
+    // skip allocating fluid scratch grids, so never enable ae36 on coupled/impact
+    // plumes. Single-plume aliases shared scratch; multi-plume retains pooled
+    // per-slot coarse RGBA16F rest maps so subsequent solves cannot overwrite them.
+    bool want36=bs_plume_wants_ae36(sflags,rmode,coupled,curlDetail);
+    if (want36) {
+        if (sourceCount==1u) {
+            bs_plume_release_rest36(sl);
+            bs_plume_capture_steam_scratch(frame->steam);
+        } else {
+            bool sameEnd=fmaxf(0.f,age)==fmaxf(0.f,age+shutter);
+            if (!bs_plume_acquire_rest36(sl,bs_plume_cell_count(&box),sameEnd,frame->steam,err,cap)) {
+                bs_plume_slot_forget(slotIdx);
+                return false;
+            }
+        }
         sl->aetherUni.micro=simd_make_float4(fmaxf(0.f,age)/box.grid.w,
             fmaxf(0.f,age+shutter)/box.grid.w, fmaxf(box.tip.w,4.f*box.span.y/box.grid.y),
             (float)((unsigned)box.chemistry.w % 257u)*.137f);
+    } else {
+        bs_plume_release_rest36(sl);
     }
     if (!bs_plume_expose(frame,sl,pi==0u,vertices,indices,box,age,shutter,err,cap)) {
         bs_plume_slot_forget(slotIdx);
@@ -124,7 +159,7 @@ static bool distill_one(BsTrace *frame,const BsObject *source,NSUInteger srcIdx,
         .hot=sl->volume, .soot=(sourceCount==1u && frame->soot) ? frame->soot : sl->scatter,
         .embers=sl->lights, .center=center, .extent=half,
         .activeCenter=center, .activeExtent=half, .nonempty=true,
-        .feather=(hasAirBox && c[BS_CAM_AIR_BOX_ENABLED]>0.f) ? c[BS_CAM_AIR_BOX_FEATHER] : 0.f,
+        .feather=feather,
     };
     if (rmode>0) {
         id<MTLTexture> sDir=nil, maj=nil; float mm=1.0f;
@@ -150,6 +185,8 @@ static bool distill_one(BsTrace *frame,const BsObject *source,NSUInteger srcIdx,
             id<MTLTexture> rOrd=nil, rLut=nil;
             bs_aether_r5_get_textures(&rOrd,&rLut);
             out->r5Ord=rOrd; out->r5Lut=rLut;
+        } else if (sourceCount>1u && want36 && sl->aetherUni.micro.z>0.f && frame->steam[4]) {
+            for (int k=0;k<4;++k) out->rest36[k]=frame->steam[k];
         }
         sl->aetherUni.mode.w=mm;
         out->uni=sl->aetherUni;
@@ -213,6 +250,13 @@ static bool publish_multi_plumes(const BsPlumeResult *res,uint32_t count,char *e
         if (r->sootDir) { tex3d[b+BsPlumeTexSootDir]=r->sootDir; flags|=BsPlumeFlagSootDir; }
         if (r->maj)     { tex3d[b+BsPlumeTexMaj]=r->maj;         flags|=BsPlumeFlagMaj; }
         if (r->r5Ord)   { tex3d[b+BsPlumeTexR5Ord]=r->r5Ord;     flags|=BsPlumeFlagR5Ord; }
+        else if (r->rest36[0] && r->rest36[1] && r->rest36[2] && r->rest36[3]) {
+            tex3d[b+BsPlumeTexAe36Ao]=r->rest36[0];
+            tex3d[b+BsPlumeTexAe36Bo]=r->rest36[1];
+            tex3d[b+BsPlumeTexAe36Ac]=r->rest36[2];
+            tex3d[b+BsPlumeTexAe36Bc]=r->rest36[3];
+            flags|=BsPlumeFlagAe36;
+        }
         if (r->r5Lut)   { lut1d[i]=r->r5Lut;                     flags|=BsPlumeFlagR5Lut; }
         if (r->hasEmbers && r->embers && r->emberCount>0) {
             flags|=BsPlumeFlagEmbers; eOff=off; eCnt=r->emberCount; off+=eCnt;
@@ -225,6 +269,8 @@ static bool publish_multi_plumes(const BsPlumeResult *res,uint32_t count,char *e
             .meta=simd_make_uint4(flags,eOff,eCnt,0),
             .activeCenter=simd_make_float4(r->activeCenter,r->nonempty ? 1.f : 0.f),
             .activeExtent=simd_make_float4(r->activeExtent,0.f),
+            .micro=r->uni.micro,
+            .ext=r->uni.ext,
         };
     }
     bs_maps_set_plumes(g_plumeTableBuf,packedEmbers,count,tex3d,lut1d);
@@ -250,8 +296,10 @@ bool bs_trace_distill(BsTrace *frame,id<MTLBuffer> vertices,id<MTLBuffer> indice
     const float *c=frame->camera;
     const BsObject *objects=frame->objects.contents;
     const BsObject *sources[BS_PLUME_MAX]={0};
+    const BsObject *extObjs[BS_PLUME_MAX]={0};
+    const BsObject *rawExts[BS_PLUME_MAX]={0};
     NSUInteger srcIdx[BS_PLUME_MAX]={0};
-    uint32_t sourceCount=0;
+    uint32_t sourceCount=0, rawExtCount=0;
     bool hasFireSurf=false;
     frame->cryo.lo.w=0;
     BsAetherUni fields={0};
@@ -268,6 +316,14 @@ bool bs_trace_distill(BsTrace *frame,id<MTLBuffer> vertices,id<MTLBuffer> indice
             if (!add_exclude_box(&fields,objects+i,err,cap)) return false;
             continue;
         }
+        if (objects[i].detail.x==BS_PLUME_EXT) {
+            if (rawExtCount>=BS_PLUME_MAX) {
+                bs_err_set(err,cap,"Scene3D plume extension record must immediately follow its owning plume (no orphan or duplicate)");
+                return false;
+            }
+            rawExts[rawExtCount++]=objects+i;
+            continue;
+        }
         if (sourceCount>=BS_PLUME_MAX) {
             bs_err_set(err,cap,"Scene3D expects at most 16 plumes per frame");
             return false;
@@ -275,6 +331,26 @@ bool bs_trace_distill(BsTrace *frame,id<MTLBuffer> vertices,id<MTLBuffer> indice
         sources[sourceCount]=objects+i;
         srcIdx[sourceCount]=i;
         sourceCount++;
+    }
+    // pathtrace_frame_mac.m packs non-light records in reverse order and saves
+    // the original authored draw index in label.x; pair each BS_PLUME_EXT with
+    // the plume whose authored index is immediately preceding (label.x - 1).
+    for (uint32_t ei=0;ei<rawExtCount;++ei) {
+        const BsObject *eo=rawExts[ei];
+        bool matched=false;
+        if (eo->label.x>0u) {
+            for (uint32_t pi=0;pi<sourceCount;++pi) {
+                if (sources[pi]->label.x==eo->label.x-1u && extObjs[pi]==NULL) {
+                    extObjs[pi]=eo;
+                    matched=true;
+                    break;
+                }
+            }
+        }
+        if (!matched) {
+            bs_err_set(err,cap,"Scene3D plume extension record must immediately follow its owning plume (no orphan or duplicate)");
+            return false;
+        }
     }
     bool attached=fields.micro.x>0 || fields.micro.y>0;
     if (sourceCount==0) {
@@ -288,20 +364,41 @@ bool bs_trace_distill(BsTrace *frame,id<MTLBuffer> vertices,id<MTLBuffer> indice
     bool hasAirBox=c[BS_CAM_AIR_BOX_ENABLED]!=0.f;
     unsigned sflags[BS_PLUME_MAX]={0}, rmodes[BS_PLUME_MAX]={0};
     bool coupled[BS_PLUME_MAX]={0}, anyCoupled=attached;
+    BsPlumeExt exts[BS_PLUME_MAX];
     for (uint32_t pi=0;pi<sourceCount;++pi) {
         if (!validate_plume(sources[pi],&fields,attached,hasAirBox,&sflags[pi],&rmodes[pi],&coupled[pi],err,cap))
             return false;
+        if (extObjs[pi]) {
+            if (!bs_plume_ext_validate(extObjs[pi],&exts[pi],err,cap)) return false;
+        } else {
+            exts[pi]=bs_plume_ext_default();
+        }
         anyCoupled=anyCoupled || coupled[pi];
     }
     if (sourceCount>1u && anyCoupled) {
         bs_err_set(err,cap,"Scene3D coupled transport (exhaust, steam box, vapor, or D3 impact) supports one plume per frame");
         return false;
     }
+    uint64_t totalBytes=0;
+    bool checkDense=(sourceCount>1u);
+    for (uint32_t pi=0;pi<sourceCount;++pi) {
+        simd_float3 ctr, hlf; float fth=0.f;
+        resolve_plume_domain(sources[pi],c,hasAirBox,&ctr,&hlf,&fth);
+        simd_float3 span=2.f*hlf;
+        float resP=sources[pi]->detail.x;
+        float sc=resP/simd_reduce_max(span);
+        simd_float3 g=simd_make_float3(cells(span.x,sc),cells(span.y,sc),cells(span.z,sc));
+        bool retain36=(sourceCount>1u) && bs_plume_wants_ae36(sflags[pi],rmodes[pi],coupled[pi],sources[pi]->scatter.z);
+        uint64_t b=plume_vram_bytes(g,sflags[pi],BsPlumeAnchors,retain36);
+        totalBytes=(b>UINT64_MAX-totalBytes) ? UINT64_MAX : (totalBytes+b);
+        if (resP>176.f || sourceCount>1u || coupled[pi]) checkDense=true;
+    }
+    if (checkDense && !dense_safe(totalBytes,err,cap)) return false;
     if (!bs_plume_ready(err,cap)) return false;
     BsPlumeResult res[BS_PLUME_MAX]={0};
     for (uint32_t pi=0;pi<sourceCount;++pi) {
         NSUInteger nextIdx=(pi+1u<sourceCount) ? srcIdx[pi+1u] : frame->count;
-        if (!distill_one(frame,sources[pi],srcIdx[pi],nextIdx,sourceCount,pi,hasAirBox,&fields,
+        if (!distill_one(frame,sources[pi],&exts[pi],srcIdx[pi],nextIdx,sourceCount,pi,hasAirBox,&fields,
                          sflags[pi],rmodes[pi],coupled[pi],vertices,indices,&res[pi],err,cap))
             return false;
     }
@@ -330,12 +427,14 @@ bool bs_trace_distill(BsTrace *frame,id<MTLBuffer> vertices,id<MTLBuffer> indice
         frame->aether=res[0].uni;
     } else {
         frame->aether.pt0Flux.w=res[0].uni.pt0Flux.w;
+        frame->aether.ext=res[0].uni.ext;
         if (fields.gndRad.w>0.f) {
             frame->aether.gndRad.w=fields.gndRad.w;
             memcpy(frame->aether.excl,fields.excl,sizeof(fields.excl));
         }
     }
-    if (sourceCount>1u && !publish_multi_plumes(res,sourceCount,err,cap)) return false;
+    bool useTable=(sourceCount>1u) || (sources[0]->aux_maps.w==1.f && !coupled[0]);
+    if (useTable && !publish_multi_plumes(res,sourceCount,err,cap)) return false;
     return true;
 }
 
@@ -347,8 +446,10 @@ void bs_fire_bind(id<MTLComputeCommandEncoder> ce,const BsTrace *frame) {
     unsigned rmode=(unsigned)(frame->aether.mode.x+0.5f);
     bool fields=(!coupled && frame->plumeCount==1u && frame->aether.micro.z>0) ||
                 (coupled && rmode>=3u);
+    bool fluxOnly=(!coupled && frame->plumeCount==1u && rmode==2u);
+    bool lutOnly=(!coupled && frame->plumeCount>1u && frame->steam[4]!=nil);
     for (NSUInteger k=0;k<6;++k)
-        [ce setTexture:fields ? frame->steam[k] : nil atIndex:22+k];
+        [ce setTexture:(fields || (k==5 && fluxOnly) || (k==4 && lutOnly)) ? frame->steam[k] : nil atIndex:22+k];
     if (frame->plume) {
         [ce setTexture:frame->soot atIndex:11];
         [ce setTexture:frame->plume atIndex:12];

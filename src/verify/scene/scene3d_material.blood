@@ -89,9 +89,10 @@ priv fn check_scene3d_subsurface(p: [f32], base: u64, kind: f32, frame: u64, k: 
         fail scene3d_mat_err(frame, k, "subsurface cannot combine with diffuse_transmission; clear subsurface/subsurface_radius or diffuse_transmission")
     }
     let metallic = p[base + INST_METALLIC]
-    if metallic > 0.0 { fail scene3d_mat_err(frame, k, "subsurface cannot combine with metallic=$metallic") }
-    if p[base + INST_MR_MAP] > 0.0 { fail scene3d_mat_err(frame, k, "subsurface cannot combine with metallic_roughness_map") }
-    if p[base + INST_METALLIC_MAP] > 0.0 { fail scene3d_mat_err(frame, k, "subsurface cannot combine with metallic_map") }
+    let has_metal_map = p[base + INST_MR_MAP] > 0.0 || p[base + INST_METALLIC_MAP] > 0.0
+    if metallic >= 1.0 && !has_metal_map {
+        fail scene3d_mat_err(frame, k, "subsurface cannot combine with metallic=$metallic")
+    }
     let wetness = p[base + MAT_WETNESS_SLOT]
     if wetness > 0.0 { fail scene3d_mat_err(frame, k, "subsurface cannot combine with wetness=$wetness") }
 }
@@ -277,6 +278,34 @@ priv fn check_scene3d_lamp_ranges(p: [f32], base: u64, kind: f32, sss: bool, fra
     }
 }
 
+/// Validates packed `DRAW_KIND_FOG` records (base `Fog` plus extended `Fog`/`Air3D` slots,
+/// whose `media`/`scatter`/`fuzz`/`surface` rows are cleared before host material validation).
+priv fn check_scene3d_fog_ranges(p: [f32], base: u64, frame: u64, k: u64) fails { Error } {
+    let ctl = base + INST_CTL
+    let phase_g = p[base + MAT_PHASE_SLOT]
+    let fog_ok = scene3d_nonneg(p[ctl]) && scene3d_nonneg(p[ctl + 1])
+        && std.f32.is_finite(p[ctl + 2]) && scene3d_nonneg(p[ctl + 3])
+        && scene3d_nonneg(p[ctl + 4]) && scene3d_in_range(p[ctl + 7], 0.0, 1.0)
+        && std.f32.is_finite(phase_g) && std.f32.abs(phase_g) < 1.0
+        && scene3d_nonneg(p[base + INST_EMISSION]) && scene3d_nonneg(p[base + INST_EMISSION + 1])
+        && scene3d_nonneg(p[base + INST_EMISSION + 2])
+        && scene3d_nonneg(p[base + FOG_SKY_DISTANCE_M])
+        && scene3d_in_range(p[base + FOG_SKY_BLEND], 0.0, 1.0)
+        && scene3d_in_range(p[base + FOG_VARIATION], 0.0, 1.0)
+        && scene3d_positive(p[base + FOG_FREQUENCY])
+        && std.f32.is_finite(p[base + FOG_TIME_S])
+        && scene3d_nonneg(p[base + FOG_LOOP_HZ])
+    if !fog_ok { fail scene3d_mat_err(frame, k, "invalid Scene3D fog settings") }
+    let lobe_g = p[base + FOG_AIR_LOBE_G]
+    let air_ok = std.f32.is_finite(lobe_g) && std.f32.abs(lobe_g) < 1.0
+        && scene3d_in_range(p[base + FOG_AIR_LOBE_WEIGHT], 0.0, 1.0)
+        && scene3d_nonneg(p[base + FOG_AIR_HEIGHT_FALLOFF])
+        && std.f32.is_finite(p[base + FOG_AIR_BASE_Y])
+        && scene3d_nonneg(p[base + FOG_AIR_LOOP_HZ])
+        && scene3d_nonneg(p[base + FOG_AIR_FIREFLY])
+    if !air_ok { fail scene3d_mat_err(frame, k, "invalid Scene3D air settings") }
+}
+
 /// Mirrors `bs_material_validate` (`src/mac/pathtrace_material_mac.m`) for non-cryo draw records.
 priv fn check_scene3d_material_ranges(p: [f32], base: u64, kind: f32, frame: u64, k: u64) fails { Error } {
     let sub = p[base + MAT_SUBSURFACE_SLOT]
@@ -377,6 +406,7 @@ priv fn check_scene3d_materials(scene: Scene3D, frame: u64) fails { Error } {
     let impact = false
     let has_air_box = scene.params[MAT_AIR_BOX_ENABLED] != 0.0
     let bounded = has_air_box
+    let prev_was_plume = false
     for k in 0..count {
         let base = CAM_WORDS + k * INST_WORDS
         let kind = scene.params[base + INST_KIND]
@@ -397,9 +427,17 @@ priv fn check_scene3d_materials(scene: Scene3D, frame: u64) fails { Error } {
         if !scene3d_integer(refl_set, 0.0, 5.0) {
             fail scene3d_mat_err(frame, k, "reflection_set=$refl_set out of integer [0, 5]")
         }
+        let after_plume = prev_was_plume
+        prev_was_plume = false
         if kind == DRAW_KIND_PLUME {
             let tag = scene.params[base+PLUME_RESOLUTION]
-            if tag == PLUME_EXHAUST {
+            if tag == PLUME_EXT {
+                if !after_plume {
+                    fail err(ErrorKind.Verify, "frame $frame: plume extension record must immediately follow its owning plume (no orphan or duplicate) (object $k)")
+                }
+                check_plume_ext_record(scene.params.view_of(), base, frame, k)?
+                continue
+            } else if tag == PLUME_EXHAUST {
                 exhausts += 1
                 if exhausts > 4 || !exhaust_ok(scene.params.view_of(), base) {
                     fail err(ErrorKind.Verify, "frame $frame: invalid exhaust pose or more than four columns (object $k)")
@@ -460,10 +498,12 @@ priv fn check_scene3d_materials(scene: Scene3D, frame: u64) fails { Error } {
                 }
                 // A pitched trail can request a host-derived crop; otherwise AirBox3D is required.
                 let has_vent = scene.params[base+29] > 0.0
-                if !has_air_box && !has_vent {
+                let has_own_box = scene.params[base + PLUME_BOUNDS_ENABLED] == 1.0
+                if !has_air_box && !has_vent && !has_own_box {
                     fail err(ErrorKind.Verify, "frame $frame: Scene3D plume needs a bounded AirBox3D (or positive trail.down_slope)")
                 }
-                bounded = bounded || has_vent
+                bounded = bounded || has_vent || has_own_box
+                prev_was_plume = true
             }
         }
         if kind == DRAW_KIND_BURST_JET {
@@ -486,7 +526,9 @@ priv fn check_scene3d_materials(scene: Scene3D, frame: u64) fails { Error } {
                 else { "roughness" }
             fail scene3d_mat_err(frame, k, "$field=$rough out of [0, 1]")
         }
-        if kind != DRAW_KIND_CRYO {
+        if kind == DRAW_KIND_FOG {
+            check_scene3d_fog_ranges(scene.params.view_of(), base, frame, k)?
+        } else if kind != DRAW_KIND_CRYO {
             check_scene3d_material_ranges(scene.params.view_of(), base, kind, frame, k)?
         }
     }

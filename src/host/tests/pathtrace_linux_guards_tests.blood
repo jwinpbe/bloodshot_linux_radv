@@ -1,5 +1,5 @@
 /// Explicit refusals off macOS for features neither Linux backend shades:
-/// active `pass_reveal`, raw `DRAW_KIND_LENS`, `sun_caustics` with photons,
+/// raw `DRAW_KIND_LENS`, `sun_caustics` with photons,
 /// `trace_detail == 2`, and `temporal_merge > 0`.
 namespace bloodshot
 
@@ -18,27 +18,6 @@ priv fn guard_reason(cam: Camera3D, q: Trace3D) -> str needs { Host } {
         let _ = trace_size(g, s, 4u32, 4u32)?
         ""
     } catch { Error { detail, .. } => detail.clone() }
-}
-
-test "bloodshot: active pass_reveal is refused off macOS while empty passes" {
-    if std.os.target() is .MacOs { return }
-    provide { Host } {
-        let g = Geometry3D {}
-        let panel = g.add(Mesh3D.panel())
-        let s = Scene3D {}
-        s.begin(guard_camera(), Trace3D { sample_key: .Some(1u64), spp: 1u32, bounces: 1u32, denoise_passes: 0u32 })
-        s.instance(panel, Transform3D {}, Material3D {})
-        let n = 4u64 * 4u64 * 4
-        let pixels = std.buf.filled<f32>(n, 0.0)
-        let out = std.buf.slice_mut<f32>(mut pixels, 0, n)
-        assert Host.pathtrace_linear_reveal(g.vertices, g.indices, g.spans, g.maps, s.params, [], 4u32, 4u32, mut out) == 1
-        assert Host.canvas_pass_reveal([]) == 1
-        let active: [f32; 20] = [0.0; 20]
-        assert Host.canvas_pass_reveal(active) == 0
-        assert host_err_text(HostErrorChannel.Canvas, "").contains("pass_reveal requires MetalRT")
-        assert Host.pathtrace_linear_reveal(g.vertices, g.indices, g.spans, g.maps, s.params, active, 4u32, 4u32, mut out) == 0
-        assert host_err_text(HostErrorChannel.Canvas, "").contains("pass_reveal requires MetalRT")
-    }
 }
 
 test "bloodshot: raw DRAW_KIND_LENS and sun_caustics with photons are refused off macOS" {
@@ -112,12 +91,14 @@ priv fn guard_reveal_render(active: bool) -> str needs { ui.WindowHost, Host } {
     } catch { Error { detail, .. } => detail.clone() }
 }
 
-test "bloodshot.gpu: active pass_reveal is refused by the render path off macOS" {
-    if std.os.target() is .MacOs { return }
-    provide { ui.WindowHost, Host } {
+test "bloodshot.gpu: active pass_reveal renders through the Linux canvas" {
+    if std.os.target() != .Linux { return }
+    provide { ui.WindowHost, Host, std.sys.SystemEnv } {
         assert guard_reveal_render(false) == ""
-        let refused = guard_reveal_render(true)
-        assert refused.contains("pass_reveal requires MetalRT")
+        let result = guard_reveal_render(true)
+        if std.sys.Env.var("BLOODSHOT_TRACE") == .Some("wgpu") {
+            assert result.contains("PassReveal3D is unsupported on wgpu")
+        } else { assert result == "" }
     }
 }
 

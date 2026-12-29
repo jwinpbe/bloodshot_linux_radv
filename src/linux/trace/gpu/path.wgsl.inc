@@ -191,7 +191,7 @@ fn path(lens0:Lens,p:vec2u,n0:Net,time:f32,count:u32)->Sample {
             // The forward pass owns E→opaque→glass→tagged spot.
             if(receiver && caustic && inside==none &&
                ((m.finish.w==5. && m.lamp.z>0. && cam.reuse.z>0.) ||
-                (hasGlass && cam.quality.z>0. && cam.history.y==0. && cam.limits.x>0. &&
+                (hasGlass && lambda==0. && cam.quality.z>0. && cam.history.y==0. && cam.limits.x>0. &&
                  cam.reuse.z==0. && cam.quality.y>=4.))) {break;}
             var k=1.;
             if(pdf>0. && m.finish.w>0. && m.finish.w!=4.) {
@@ -199,7 +199,7 @@ fn path(lens0:Lens,p:vec2u,n0:Net,time:f32,count:u32)->Sample {
                 k=balance(pdf,panelPdf(hit.id,lr.d,hit.t+lastDist)*portalDensity(m,lr,hit.t+lastDist));
             }
             if(hasStar && m.finish.w==4.) {
-                let omega=tau*cap(m,m.offset.xyz-r.o);
+                let omega=tau*cap(m,m.offset.xyz-(r.o-r.d*lastDist));
                 if(pdf>0.) {k=balance(pdf,(1.-cam.envP)*m.ny.w/max(1.e-20,omega));}
                 if(depth==0u) {k*=m.base.x;}
                 let ct=coronaT(m,r,hit.t,hash32(n.seed+n.sample*53u+key)+4u);
@@ -228,9 +228,9 @@ fn path(lens0:Lens,p:vec2u,n0:Net,time:f32,count:u32)->Sample {
         if(depth>0u) {frame=basis(r.d);}
         var s=surface(hit,r,time,width,frame,depth==0u && mask==1u,depth<2u);
         if(hasGlass && m.medium.w>1. && m.media.w==0. && !s.front && media.n>0u && media.id[media.n-1u]!=hit.id) {
-            inside=mediumStep(&media,hit.id,false);
+            inside=mediumStep(&media,hit.id,false); if(pdf>0.) {lastDist+=hit.t;}
             if(thinCross<16u) {thinCross++;maxDepth++;}
-            r=Ray(offset(s.point,-s.geometric),r.d);
+            r=Ray(surfOffset(s,-s.geometric),r.d);
             continue;
         }
         if(m.medium.w<=1. && !(hasFiber && s.strand.y!=0.)) {
@@ -241,7 +241,7 @@ fn path(lens0:Lens,p:vec2u,n0:Net,time:f32,count:u32)->Sample {
                 s.coatAxes=tangent(cvn,s.coatAxes[0],s.coatAxes[1]);
             } else {s.coatAxes=s.axes;}
         }
-        if(m.pbr.y!=0. || (hasFire && m.closeX.w==4. && m.finish.w==0.)) {
+        if(m.pbr.y!=0. || (hasFire && m.closeX.w==4. && m.finish.w==0.) || (hasGlass && m.finish.w==0. && m.medium.w>1. && m.media.w>0. && peak(m.emit.xyz)>0.)) {
             var em=s.emission;
             var ss=1.;
             var ds=1.;
@@ -304,11 +304,11 @@ fn path(lens0:Lens,p:vec2u,n0:Net,time:f32,count:u32)->Sample {
                 let refl=reflect(r.d,s.axes[2]);
                 let skipPhoton=receiver && cam.reuse.z>0.;
                 if(inside==none && !skipPhoton && depth+1u<maxDepth && depth<4u && peak(rSlab)>1.e-7) {
-                    let light=glint(Ray(offset(s.point,s.geometric),refl),time,n,depth,bounce,width,spread);
+                    let light=glint(Ray(surfOffset(s,s.geometric),refl),time,n,depth,bounce,width,spread);
                     if(light.w!=0.) {sample.light+=weight*rSlab*light.xyz;rSlab=vec3f(0);}
                 }
                 if(branch==0u && !splitActive && depth==0u && depth+1u<maxDepth && cam.shutter.z>0. && m.closeY.w==0. && peak(rSlab)>1.e-4) {
-                    splitRay=Ray(offset(s.point,s.geometric),refl);splitWeight=weight*rSlab;
+                    splitRay=Ray(surfOffset(s,s.geometric),refl);splitWeight=weight*rSlab;
                     splitWidth=width;splitMask=bounce;splitActive=true;rSlab=vec3f(0);
                 }
                 let rr=peak(rSlab);let tt=peak(tSlab);let rt=rr+tt;
@@ -329,7 +329,7 @@ fn path(lens0:Lens,p:vec2u,n0:Net,time:f32,count:u32)->Sample {
                     if(cam.reuse.z>0.) {caustic=caustic || receiver;} else {receiver=false;}
                     pdf=0.;lastDist=0.;
                 }
-                r=Ray(offset(s.point,select(s.geometric,-s.geometric,transmit)),d);
+                r=Ray(surfOffset(s,select(s.geometric,-s.geometric,transmit)),d);
                 continue;
             }
             if(hasSolidGlass) {
@@ -374,7 +374,7 @@ fn path(lens0:Lens,p:vec2u,n0:Net,time:f32,count:u32)->Sample {
                 tir=!(ct>0.);
                 var chance=f;
                 if(ct>0. && inside==none && depth+1u<maxDepth && depth<4u) {
-                    let q=offset(s.point,s.geometric);
+                    let q=surfOffset(s,s.geometric);
                     let light=glint(Ray(q,d),time,n,depth,bounce,width,spread);
                     if(light.w!=0.) {
                         sample.light+=weight*rho*light.xyz;
@@ -400,7 +400,7 @@ fn path(lens0:Lens,p:vec2u,n0:Net,time:f32,count:u32)->Sample {
                 mask=bounce;
                 lastGloss=vec3f(1);
             }
-            r=Ray(offset(s.point,select(s.geometric,-s.geometric,transmit)),d);
+            r=Ray(surfOffset(s,select(s.geometric,-s.geometric,transmit)),d);
             pdf=0.;
             continue;
             }
@@ -417,27 +417,42 @@ fn path(lens0:Lens,p:vec2u,n0:Net,time:f32,count:u32)->Sample {
             let probe=Net(n.seed+0x7ebf5b1du,n.sample);
             let radial=draw(probe,1u);
             let dir=basis(s.geometric)*vec3f(disk(draw(probe,0u),radial),sqrt(1.-radial));
-            let contact=Ray(offset(s.point,s.geometric),dir);
+            let contact=Ray(surfOffset(s,s.geometric),dir);
             if(intersect(contact,time,2u,cam.contactRange).id!=none) {l.kd*=1.-cam.contactLoss;}
         }
-        if(hasSkin && (m.closeZ.w>0. || any(m.media.xyz>vec3f(0))) && s.front) {
+        if(hasSkin && (m.closeZ.w>0. || any(m.media.xyz>vec3f(0))) && s.front && s.metal<1.) {
             let salt=n.seed+key+0x9e3779b9u*n.sample;
             if(random01(salt^0xdd9d2471u)<s.tissue.x) {
-                let spec=select(0.,clamp(l.ps+l.pc,.25,.6),peak(l.f0)>0. || l.coat>0.);
+                let fuzzRefl=hasFuzz && l.pf>0.;
+                let spec=select(select(0.,clamp(l.ps+l.pc,.25,.6),peak(l.f0)>0. || l.ps>0. || l.coat>0.),
+                                clamp(l.ps+l.pc+l.pf,.25,.9),fuzzRefl);
                 if(random01(salt^0x77ee963fu)<spec) {
                     l.kd=vec3f(0);
-                    let gsum=l.ps+l.pc;
-                    if(gsum>0.) {
-                        l.ps/=gsum;
-                        l.pc/=gsum;
+                    if(fuzzRefl) {
+                        let gsum=l.ps+l.pc+l.pf;
+                        l.ps/=gsum;l.pc/=gsum;l.pf=max(0.,1.-l.ps-l.pc);
                     } else {
-                        l.ps=1.;
-                        l.pc=0.;
+                        let gsum=l.ps+l.pc;
+                        if(gsum>0.) {l.ps/=gsum;l.pc/=gsum;}
+                        else {l.ps=1.;l.pc=0.;}
                     }
                     weight/=spec;
                 } else {
                     let event=diffusePatch(hit.id,s,time,width,draw(n,key+10u),salt);
-                    weight*=event.gain/(1.-spec);
+                    var gain=event.gain;
+                    let rw=m.lamp.z<=-1.;
+                    if(rw) {
+                        if(!(peak(gain)>0.)) {break;}
+                        // Random-walk SSS already includes mapped pigment via single-scattering albedo.
+                        l.kd=vec3f(s.ao*(1.-s.metal));
+                        l.diffuseRough=0.;
+                    }
+                    if(hasFuzz && l.fuzzWeight>0.) {
+                        gain*=1.-l.fuzzWeight*l.fuzzLtc.z;
+                        l.fuzzWeight=0.;l.pf=0.;
+                    }
+                    weight*=gain/(1.-spec);
+                    if(rw && !(peak(weight)>0.)) {break;}
                     s.point=event.at.point;s.geometric=event.at.facet;
                     s.axes=basis(event.at.n);
                     s.coatAxes=s.axes;
@@ -484,7 +499,7 @@ fn path(lens0:Lens,p:vec2u,n0:Net,time:f32,count:u32)->Sample {
             let chance=min(.95,max(water,.56*s.water));
             if(residual<chance) {
                 weight*=water/chance;
-                r=Ray(offset(s.point,s.geometric),reflect(r.d,waterN));
+                r=Ray(surfOffset(s,s.geometric),reflect(r.d,waterN));
                 lastGloss=vec3f(1);
                 pdf=0.;
                 continue;
@@ -524,7 +539,7 @@ fn path(lens0:Lens,p:vec2u,n0:Net,time:f32,count:u32)->Sample {
         if(hasFiber && l.fiber) {
             r=Ray(fiberOrigin(s,d),d);
             start=fiberExit(s,l.id,r,time,far,mask);
-        } else {r=Ray(offset(s.point,select(s.geometric,-s.geometric,back)),d);}
+        } else {r=Ray(surfOffset(s,select(s.geometric,-s.geometric,back)),d);}
     }
     }
     if(split) {
@@ -678,11 +693,12 @@ fn trace(@builtin(workgroup_id) block:vec3u,@builtin(local_invocation_index) lan
         }
         let count=f32(pixel.samples);
         let denom=max(1.,count-1.);
-        let v=pixel.total/count;
+        // Vulkan OpFDiv allows 2.5 ULP (e.g. x * rcp(count) -> 0.99999994 for 24/24).
+        let v=select(pixel.total/count,vec4f(1.),pixel.total==vec4f(count));
         let variance=max(0.,v.w-dot(v.xyz,v.xyz)/3.)/denom;
         pixel.total=cam.quality.w*vec4f(v.xyz,select(cam.quality.w*variance,v.w,meter));
         if(split) {
-            let gv=gpix.total/count;
+            let gv=select(gpix.total/count,vec4f(1.),gpix.total==vec4f(count));
             let gvar=max(0.,gv.w-dot(gv.xyz,gv.xyz)/3.)/denom;
             gpix.total=cam.quality.w*vec4f(gv.xyz,cam.quality.w*gvar);
         }

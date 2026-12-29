@@ -211,7 +211,6 @@ static Kernels *compile(Compute *g,SharedCache *sc,uint64_t key,bool seed,bool b
     const char *media_hdr=key&MediaOn ? "const hasMedia=true;\n" : "const hasMedia=false;\n";
     const char *balls=key&SphereOn ? spheres : "const hasSphere=false;\n"
         "fn sphereTrace(r:Ray,t:f32,mask:u32,start:f32,near:Hit)->Hit {return near;}\n"
-        "fn sphereOccluded(r:Ray,t:f32,start:f32,end:f32,skip:u32,own:bool)->bool {return false;}\n"
         "fn sphereFrame(ix:u32,p:vec3f,fallback:vec3f,t:f32)->Sphere {return Sphere();}\n";
     const char *header=key&Paged ? pages : tables;
     size_t tlen=strlen(thermal),mlen=strlen(media_hdr),blen=strlen(balls),hlen=strlen(header);

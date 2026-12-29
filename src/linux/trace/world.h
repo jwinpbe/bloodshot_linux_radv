@@ -72,8 +72,6 @@ typedef struct {
   Mesh *meshes;
   bool deform,grooms;
   uint64_t version,prefix;
-  float *stream;
-  uint64_t stream_cap;
 } Bank;
 typedef struct Facet Facet;
 typedef struct {
@@ -124,10 +122,10 @@ typedef struct {
   // Emitter ids grow from the start of lights, mist ids from the end.
   uint32_t count,*lights,light_count,mists;
   float contact_range,contact_loss;
-  V4 fog0,fog1;
+  V4 fog0,fog1,fog3,fog4,air0,air1;
   float fog_sun_inscatter,fog_anisotropy;
   Tree tree;
-  bool panes,glass,dispersion,stellar,softboxes,nested_prio,med_analytic,med_tlas_nulls,alpha,holdout;
+  bool panes,glass,dispersion,stellar,softboxes,nested_prio,med_analytic,med_tlas_nulls,alpha,holdout,reveal;
   unsigned pilots;
   const Object *orbit;
   const Material *pilot;
@@ -149,8 +147,13 @@ typedef struct {
   uint64_t n;
   uint32_t mesh;
 } Patch;
-// Mirrors PATCH_MULTI_* and DYN_MESH_MAX_PER_FRAME in src/geometry/mesh/patch3d.blood.
-enum : uint32_t { PatchMultiTag=0xFFFFFFFEu, PatchMultiMagic=0x424D4431u, PatchMultiMax=256u };
+
+typedef struct {
+  uint32_t mode;
+  bool planar;
+  float radius,edge_width,wire_width,band_width,depth_scale,strength;
+  V origin,plane_normal,edge_color,wire_color;
+} PtReveal;
 
 typedef struct {
   Bank bank;
@@ -165,6 +168,7 @@ typedef struct {
   struct PtMatExt *mat_ext;
   struct PtSpheres *spheres;
   struct PtMediums *mediums;
+  PtReveal reveal;
 } Scene;
 
 typedef struct {
@@ -239,6 +243,12 @@ void pt_spheres_attach(World *w,const Scene *s,bool *sweep);
 void pt_spheres_hit(const struct PtSpheres *sp,uint32_t obj_base,Ray r,float time,
                     uint32_t mask,float start,Hit *h,bool any);
 V pt_sphere_hit_frame(const struct PtSpheres *sp,uint32_t prim,float time,V fallback,V *pos);
+V pt_sphere_tint(const struct PtSpheres *sp,uint32_t prim);
+const char *pt_reveal_pending(const float *p,uint64_t n);
+void pt_reveal_clear_pending(void);
+void pt_reveal_reset(Scene *s);
+void pt_reveal_commit(Scene *s);
+const char *pt_reveal_stage(const float *p,uint64_t n);
 void pt_set_region(uint32_t x,uint32_t y,uint32_t w,uint32_t h);
 const char *pt_render(Scene *s,unsigned w,unsigned h,const float *backdrop,float *out);
 const char *pt_pick(Scene *s,const uint32_t *ext_of_draw,uint64_t neod,

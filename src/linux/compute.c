@@ -152,6 +152,17 @@ Compute *bs_compute(void) {
     if (getenv("BLOODSHOT_GPU_INFO")) fprintf(stderr,"compute: %s\n",g->adapter);
   } else g->software=true;
   WGPUDeviceDescriptor dd=WGPU_DEVICE_DESCRIPTOR_INIT;
+  WGPULimits supported=WGPU_LIMITS_INIT,required=WGPU_LIMITS_INIT;
+  if (wgpuAdapterGetLimits(w.adapter,&supported)==WGPUStatus_Success) {
+    uint32_t want=bs_clamp_max_texture_2d(supported.maxTextureDimension2D);
+    if (want>BS_COMPUTE_BASE_TEXTURE_2D) {
+      required.maxTextureDimension2D=want;
+      dd.requiredLimits=&required;
+    }
+  }
+  dd.deviceLostCallbackInfo.mode=WGPUCallbackMode_AllowSpontaneous;
+  dd.deviceLostCallbackInfo.callback=device_lost;
+  dd.deviceLostCallbackInfo.userdata1=&tls_compute;
   dd.uncapturedErrorCallbackInfo.callback=uncaptured;
   dd.uncapturedErrorCallbackInfo.userdata1=&tls_compute;
   dd.uncapturedErrorCallbackInfo.userdata2=(void *)(uintptr_t)g->epoch;
@@ -181,6 +192,16 @@ done:
 #else
 static bool take_uncaptured(Compute *) { return false; }
 #endif
+uint32_t bs_compute_max_texture_2d(void) {
+  Compute *g=bs_compute();
+  if (!g || !g->device || is_lost(g)) return 8192u;
+  WGPULimits limits=WGPU_LIMITS_INIT;
+  if (wgpuDeviceGetLimits(g->device,&limits)==WGPUStatus_Success &&
+      limits.maxTextureDimension2D!=WGPU_LIMIT_U32_UNDEFINED &&
+      limits.maxTextureDimension2D>8192u)
+    return limits.maxTextureDimension2D;
+  return 8192u;
+}
 static void checked(WGPUPopErrorScopeStatus status,WGPUErrorType type,WGPUStringView m,void *ctx,void *) {
   finish(ctx,status==WGPUPopErrorScopeStatus_Success && type==WGPUErrorType_NoError,m,"wgpu: ");
 }

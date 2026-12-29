@@ -258,6 +258,11 @@ test "bloodshot.gpu: wgpu tile policy caps integrated GPU batches and formats di
         assert !compute_c.contains("wgpuInstanceProcessEvents(")
         assert !dispatch_c.contains("wgpuInstanceProcessEvents(")
 
+        // Keep the 12 KiB LTC sheen LUT in the bound data table, not a WGSL const array (#474).
+        let fuzz_wgsl = std.sys.Fs.read_text("src/linux/trace/gpu/fuzz.wgsl.inc")?
+        assert !fuzz_wgsl.contains("array<")
+        assert fuzz_wgsl.contains("indexAt(")
+
         let probe = std.sys.command("clang")
         probe.args = ["--version"]
         let has_cc = try {
