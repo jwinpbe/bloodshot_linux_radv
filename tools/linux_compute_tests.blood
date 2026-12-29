@@ -133,6 +133,9 @@ typedef void *WGPUSampler;
 typedef struct { uint32_t binding; } WGPUBindGroupEntry;
 typedef struct { uint32_t unused; } WGPUShaderModuleDescriptor;
 typedef uint64_t WGPUBufferUsage;
+void wgpuTextureViewRelease(WGPUTextureView);
+void wgpuTextureRelease(WGPUTexture);
+void wgpuSamplerRelease(WGPUSampler);
 """
 
 priv const LAYOUT_HARNESS: str = """
@@ -140,6 +143,20 @@ priv const LAYOUT_HARNESS: str = """
 #include <stdint.h>
 #include <string.h>
 #include "src/linux/trace/gpu/packet.h"
+
+// This harness links the packet writer but only plans tables for triangle scenes.
+#include <stdlib.h>
+void wgpuTextureViewRelease(WGPUTextureView) { abort(); }
+void wgpuTextureRelease(WGPUTexture) { abort(); }
+void wgpuSamplerRelease(WGPUSampler) { abort(); }
+void bs_release(Storage *) { abort(); }
+uint64_t pt_spheres_version(const struct PtSpheres *) { abort(); }
+bool pt_spheres_wgpu_ok(const struct PtSpheres *, const char **) { abort(); }
+const Tree *pt_spheres_tree(const struct PtSpheres *) { abort(); }
+size_t pt_spheres_stride(const struct PtSpheres *) { abort(); }
+size_t pt_spheres_vertex_count(const struct PtSpheres *) { abort(); }
+void pt_spheres_gpu_layout(const struct PtSpheres *, size_t *, size_t *, size_t *) { abort(); }
+void pt_spheres_pack_vertices(const struct PtSpheres *, float *) { abort(); }
 
 static uint32_t g_max_tex_2d = 8192u;
 static unsigned g_limit_calls = 0u;
@@ -195,7 +212,7 @@ int main(void) {
   init_fixture(&f);
   g_max_tex_2d = 8192u;
   g_limit_calls = 0u;
-  assert(pt_layout(&f.exp, &p) == NULL);
+  assert(pt_layout(&f.exp, f.exp.width * f.exp.height, &p) == NULL);
   assert(!p.paged);
   assert(g_limit_calls == 0u);
 
@@ -212,7 +229,7 @@ int main(void) {
 
   g_max_tex_2d = 8192u;
   g_limit_calls = 0u;
-  err = pt_layout(&f.exp, &p);
+  err = pt_layout(&f.exp, f.exp.width * f.exp.height, &p);
   assert(err != NULL);
   assert(g_limit_calls == 1u);
   assert(p.texels == 67108871u);
@@ -224,7 +241,7 @@ int main(void) {
   assert(strstr(err, "1024 MiB") != NULL);
 
   g_max_tex_2d = 16384u;
-  assert(pt_layout(&f.exp, &p) == NULL);
+  assert(pt_layout(&f.exp, f.exp.width * f.exp.height, &p) == NULL);
   assert(p.paged && p.texels == 67108871u);
 
   // 9372-row atlas (~1.14 GiB): rejected at 8192, accepted at 16384.
@@ -232,47 +249,47 @@ int main(void) {
   Dome big_sky = {.source = 1, .width = 8192u, .height = 9371u};
   f.world.dome = &big_sky;
   g_max_tex_2d = 8192u;
-  err = pt_layout(&f.exp, &p);
+  err = pt_layout(&f.exp, f.exp.width * f.exp.height, &p);
   assert(err != NULL && strstr(err, "atlas") != NULL && strstr(err, "9372 rows") != NULL);
   g_max_tex_2d = 16384u;
-  assert(pt_layout(&f.exp, &p) == NULL && p.paged);
+  assert(pt_layout(&f.exp, f.exp.width * f.exp.height, &p) == NULL && p.paged);
 
   // nodes overflow: (33554432 + 1) * 2 = 67,108,866 texels -> 8193 rows.
   init_fixture(&f);
   f.mesh.tree.used = 33554432u;
   g_max_tex_2d = 8192u;
-  err = pt_layout(&f.exp, &p);
+  err = pt_layout(&f.exp, f.exp.width * f.exp.height, &p);
   assert(err != NULL && strstr(err, "nodes") != NULL);
   assert(strstr(err, "8193 rows") != NULL && strstr(err, "limit is 8192 rows") != NULL);
   g_max_tex_2d = 16384u;
-  assert(pt_layout(&f.exp, &p) == NULL && p.paged);
+  assert(pt_layout(&f.exp, f.exp.width * f.exp.height, &p) == NULL && p.paged);
 
   // indices overflow: 3072 + 4 * 67108096 + leaf words -> 67,108,866 texels -> 8193 rows.
   init_fixture(&f);
   f.mesh.span.length = 3u * 67108096u;
   g_max_tex_2d = 8192u;
-  err = pt_layout(&f.exp, &p);
+  err = pt_layout(&f.exp, f.exp.width * f.exp.height, &p);
   assert(err != NULL && strstr(err, "indices") != NULL);
   assert(strstr(err, "8193 rows") != NULL && strstr(err, "limit is 8192 rows") != NULL);
   g_max_tex_2d = 16384u;
-  assert(pt_layout(&f.exp, &p) == NULL && p.paged);
+  assert(pt_layout(&f.exp, f.exp.width * f.exp.height, &p) == NULL && p.paged);
 
   // vertices overflow: (268435464 / 8) * 2 = 67,108,866 texels -> 8193 rows.
   init_fixture(&f);
   f.bank.packed_nv = 33554433u * 8u;
   g_max_tex_2d = 8192u;
-  err = pt_layout(&f.exp, &p);
+  err = pt_layout(&f.exp, f.exp.width * f.exp.height, &p);
   assert(err != NULL && strstr(err, "vertices") != NULL);
   assert(strstr(err, "8193 rows") != NULL && strstr(err, "limit is 8192 rows") != NULL);
   g_max_tex_2d = 16384u;
-  assert(pt_layout(&f.exp, &p) == NULL && p.paged);
+  assert(pt_layout(&f.exp, f.exp.width * f.exp.height, &p) == NULL && p.paged);
 
   // Single-table cap stays at 16384 rows (2 GiB) even if a device reports 32768.
   init_fixture(&f);
   Dome over_sky = {.source = 1, .width = 8192u, .height = 16384u};
   f.world.dome = &over_sky;
   g_max_tex_2d = 32768u;
-  err = pt_layout(&f.exp, &p);
+  err = pt_layout(&f.exp, f.exp.width * f.exp.height, &p);
   assert(err != NULL && strstr(err, "atlas") != NULL);
   assert(strstr(err, "16385 rows") != NULL && strstr(err, "limit is 16384 rows") != NULL);
 
@@ -282,7 +299,7 @@ int main(void) {
   f.world.dome = &half_sky;
   f.bank.packed_nv = 36864000u * 8u;
   g_max_tex_2d = 16384u;
-  err = pt_layout(&f.exp, &p);
+  err = pt_layout(&f.exp, f.exp.width * f.exp.height, &p);
   assert(err != NULL && strstr(err, "Scene3D tables exceed a 2 GiB wgpu budget") != NULL);
   assert(strstr(err, "vertices 1125") != NULL && strstr(err, "atlas 1126 MiB") != NULL);
   assert(strstr(err, "limit is 2048 MiB") != NULL);
@@ -295,7 +312,7 @@ int main(void) {
   f.maps.images = &huge_img;
   f.world.dome = &huge_sky;
   g_max_tex_2d = 16384u;
-  err = pt_layout(&f.exp, &p);
+  err = pt_layout(&f.exp, f.exp.width * f.exp.height, &p);
   assert(err != NULL && strstr(err, "atlas") != NULL && strstr(err, "limit is 16384 rows") != NULL);
 
   return 0;
